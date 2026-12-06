@@ -17,127 +17,127 @@ fn make_box(tag: &str) -> WebCore {
     // Em values are resolved by the layout engine relative to the element's own font size.
     match tag {
         "h1" => {
-            std::sync::Arc::make_mut(&mut b.style).font_size = CssLength::Em(2.0);
-            std::sync::Arc::make_mut(&mut b.style).font_weight = FontWeight::Bold;
-            std::sync::Arc::make_mut(&mut b.style).display = Display::Block;
-            std::sync::Arc::make_mut(&mut b.style).margin_top = CssLength::Em(0.67);
-            std::sync::Arc::make_mut(&mut b.style).margin_bottom = CssLength::Em(0.67);
+            std::sync::Arc::make_mut(&mut b.style).font.font_size = CssLength::Em(2.0);
+            std::sync::Arc::make_mut(&mut b.style).font.font_weight = FontWeight::Bold;
+            std::sync::Arc::make_mut(&mut b.style).box_.display = Display::Block;
+            std::sync::Arc::make_mut(&mut b.style).spacing.margin_top = CssLength::Em(0.67);
+            std::sync::Arc::make_mut(&mut b.style).spacing.margin_bottom = CssLength::Em(0.67);
         }
         "h2" => {
-            std::sync::Arc::make_mut(&mut b.style).font_size = CssLength::Em(1.5);
-            std::sync::Arc::make_mut(&mut b.style).font_weight = FontWeight::Bold;
-            std::sync::Arc::make_mut(&mut b.style).display = Display::Block;
-            std::sync::Arc::make_mut(&mut b.style).margin_top = CssLength::Em(0.83);
-            std::sync::Arc::make_mut(&mut b.style).margin_bottom = CssLength::Em(0.83);
+            std::sync::Arc::make_mut(&mut b.style).font.font_size = CssLength::Em(1.5);
+            std::sync::Arc::make_mut(&mut b.style).font.font_weight = FontWeight::Bold;
+            std::sync::Arc::make_mut(&mut b.style).box_.display = Display::Block;
+            std::sync::Arc::make_mut(&mut b.style).spacing.margin_top = CssLength::Em(0.83);
+            std::sync::Arc::make_mut(&mut b.style).spacing.margin_bottom = CssLength::Em(0.83);
         }
         "h3" => {
-            std::sync::Arc::make_mut(&mut b.style).font_size = CssLength::Em(1.17);
-            std::sync::Arc::make_mut(&mut b.style).font_weight = FontWeight::Bold;
-            std::sync::Arc::make_mut(&mut b.style).display = Display::Block;
-            std::sync::Arc::make_mut(&mut b.style).margin_top = CssLength::Em(1.0);
-            std::sync::Arc::make_mut(&mut b.style).margin_bottom = CssLength::Em(1.0);
+            std::sync::Arc::make_mut(&mut b.style).font.font_size = CssLength::Em(1.17);
+            std::sync::Arc::make_mut(&mut b.style).font.font_weight = FontWeight::Bold;
+            std::sync::Arc::make_mut(&mut b.style).box_.display = Display::Block;
+            std::sync::Arc::make_mut(&mut b.style).spacing.margin_top = CssLength::Em(1.0);
+            std::sync::Arc::make_mut(&mut b.style).spacing.margin_bottom = CssLength::Em(1.0);
         }
         "h4" => {
-            std::sync::Arc::make_mut(&mut b.style).font_size = CssLength::Em(1.0);
-            std::sync::Arc::make_mut(&mut b.style).font_weight = FontWeight::Bold;
-            std::sync::Arc::make_mut(&mut b.style).display = Display::Block;
-            std::sync::Arc::make_mut(&mut b.style).margin_top = CssLength::Em(1.33);
-            std::sync::Arc::make_mut(&mut b.style).margin_bottom = CssLength::Em(1.33);
+            std::sync::Arc::make_mut(&mut b.style).font.font_size = CssLength::Em(1.0);
+            std::sync::Arc::make_mut(&mut b.style).font.font_weight = FontWeight::Bold;
+            std::sync::Arc::make_mut(&mut b.style).box_.display = Display::Block;
+            std::sync::Arc::make_mut(&mut b.style).spacing.margin_top = CssLength::Em(1.33);
+            std::sync::Arc::make_mut(&mut b.style).spacing.margin_bottom = CssLength::Em(1.33);
         }
         "h5" => {
-            std::sync::Arc::make_mut(&mut b.style).font_size = CssLength::Em(0.83);
-            std::sync::Arc::make_mut(&mut b.style).font_weight = FontWeight::Bold;
-            std::sync::Arc::make_mut(&mut b.style).display = Display::Block;
-            std::sync::Arc::make_mut(&mut b.style).margin_top = CssLength::Em(1.67);
-            std::sync::Arc::make_mut(&mut b.style).margin_bottom = CssLength::Em(1.67);
+            std::sync::Arc::make_mut(&mut b.style).font.font_size = CssLength::Em(0.83);
+            std::sync::Arc::make_mut(&mut b.style).font.font_weight = FontWeight::Bold;
+            std::sync::Arc::make_mut(&mut b.style).box_.display = Display::Block;
+            std::sync::Arc::make_mut(&mut b.style).spacing.margin_top = CssLength::Em(1.67);
+            std::sync::Arc::make_mut(&mut b.style).spacing.margin_bottom = CssLength::Em(1.67);
         }
         "h6" => {
-            std::sync::Arc::make_mut(&mut b.style).font_size = CssLength::Em(0.67);
-            std::sync::Arc::make_mut(&mut b.style).font_weight = FontWeight::Bold;
-            std::sync::Arc::make_mut(&mut b.style).display = Display::Block;
-            std::sync::Arc::make_mut(&mut b.style).margin_top = CssLength::Em(2.33);
-            std::sync::Arc::make_mut(&mut b.style).margin_bottom = CssLength::Em(2.33);
+            std::sync::Arc::make_mut(&mut b.style).font.font_size = CssLength::Em(0.67);
+            std::sync::Arc::make_mut(&mut b.style).font.font_weight = FontWeight::Bold;
+            std::sync::Arc::make_mut(&mut b.style).box_.display = Display::Block;
+            std::sync::Arc::make_mut(&mut b.style).spacing.margin_top = CssLength::Em(2.33);
+            std::sync::Arc::make_mut(&mut b.style).spacing.margin_bottom = CssLength::Em(2.33);
         }
         "p" => {
-            std::sync::Arc::make_mut(&mut b.style).display = Display::Block;
-            std::sync::Arc::make_mut(&mut b.style).margin_top = CssLength::Em(1.0);
-            std::sync::Arc::make_mut(&mut b.style).margin_bottom = CssLength::Em(1.0);
+            std::sync::Arc::make_mut(&mut b.style).box_.display = Display::Block;
+            std::sync::Arc::make_mut(&mut b.style).spacing.margin_top = CssLength::Em(1.0);
+            std::sync::Arc::make_mut(&mut b.style).spacing.margin_bottom = CssLength::Em(1.0);
         }
         "blockquote" => {
-            std::sync::Arc::make_mut(&mut b.style).display = Display::Block;
-            std::sync::Arc::make_mut(&mut b.style).margin_left = CssLength::Px(40.0);
-            std::sync::Arc::make_mut(&mut b.style).margin_right = CssLength::Px(40.0);
-            std::sync::Arc::make_mut(&mut b.style).margin_top = CssLength::Em(1.0);
-            std::sync::Arc::make_mut(&mut b.style).margin_bottom = CssLength::Em(1.0);
+            std::sync::Arc::make_mut(&mut b.style).box_.display = Display::Block;
+            std::sync::Arc::make_mut(&mut b.style).spacing.margin_left = CssLength::Px(40.0);
+            std::sync::Arc::make_mut(&mut b.style).spacing.margin_right = CssLength::Px(40.0);
+            std::sync::Arc::make_mut(&mut b.style).spacing.margin_top = CssLength::Em(1.0);
+            std::sync::Arc::make_mut(&mut b.style).spacing.margin_bottom = CssLength::Em(1.0);
         }
         "pre" => {
-            std::sync::Arc::make_mut(&mut b.style).display = Display::Block;
-            std::sync::Arc::make_mut(&mut b.style).white_space = WhiteSpace::Pre;
-            std::sync::Arc::make_mut(&mut b.style).font_family = "monospace".to_string();
-            std::sync::Arc::make_mut(&mut b.style).margin_top = CssLength::Em(1.0);
-            std::sync::Arc::make_mut(&mut b.style).margin_bottom = CssLength::Em(1.0);
+            std::sync::Arc::make_mut(&mut b.style).box_.display = Display::Block;
+            std::sync::Arc::make_mut(&mut b.style).text.white_space = WhiteSpace::Pre;
+            std::sync::Arc::make_mut(&mut b.style).font.font_family = "monospace".to_string();
+            std::sync::Arc::make_mut(&mut b.style).spacing.margin_top = CssLength::Em(1.0);
+            std::sync::Arc::make_mut(&mut b.style).spacing.margin_bottom = CssLength::Em(1.0);
         }
         "ul" | "ol" => {
-            std::sync::Arc::make_mut(&mut b.style).display = Display::Block;
-            std::sync::Arc::make_mut(&mut b.style).margin_top = CssLength::Em(1.0);
-            std::sync::Arc::make_mut(&mut b.style).margin_bottom = CssLength::Em(1.0);
-            std::sync::Arc::make_mut(&mut b.style).padding_left = CssLength::Px(40.0);
+            std::sync::Arc::make_mut(&mut b.style).box_.display = Display::Block;
+            std::sync::Arc::make_mut(&mut b.style).spacing.margin_top = CssLength::Em(1.0);
+            std::sync::Arc::make_mut(&mut b.style).spacing.margin_bottom = CssLength::Em(1.0);
+            std::sync::Arc::make_mut(&mut b.style).spacing.padding_left = CssLength::Px(40.0);
         }
         "li" => {
-            std::sync::Arc::make_mut(&mut b.style).display = Display::ListItem;
+            std::sync::Arc::make_mut(&mut b.style).box_.display = Display::ListItem;
         }
         "hr" => {
-            std::sync::Arc::make_mut(&mut b.style).display = Display::Block;
-            std::sync::Arc::make_mut(&mut b.style).margin_top = CssLength::Em(0.5);
-            std::sync::Arc::make_mut(&mut b.style).margin_bottom = CssLength::Em(0.5);
+            std::sync::Arc::make_mut(&mut b.style).box_.display = Display::Block;
+            std::sync::Arc::make_mut(&mut b.style).spacing.margin_top = CssLength::Em(0.5);
+            std::sync::Arc::make_mut(&mut b.style).spacing.margin_bottom = CssLength::Em(0.5);
         }
         "table" => {
-            std::sync::Arc::make_mut(&mut b.style).display = Display::Table;
-            std::sync::Arc::make_mut(&mut b.style).margin_top = CssLength::Em(1.0);
-            std::sync::Arc::make_mut(&mut b.style).margin_bottom = CssLength::Em(1.0);
+            std::sync::Arc::make_mut(&mut b.style).box_.display = Display::Table;
+            std::sync::Arc::make_mut(&mut b.style).spacing.margin_top = CssLength::Em(1.0);
+            std::sync::Arc::make_mut(&mut b.style).spacing.margin_bottom = CssLength::Em(1.0);
         }
         "thead" | "tbody" | "tfoot" => {
-            std::sync::Arc::make_mut(&mut b.style).display = Display::TableRowGroup;
+            std::sync::Arc::make_mut(&mut b.style).box_.display = Display::TableRowGroup;
         }
         "tr" => {
-            std::sync::Arc::make_mut(&mut b.style).display = Display::TableRow;
+            std::sync::Arc::make_mut(&mut b.style).box_.display = Display::TableRow;
         }
         "th" => {
-            std::sync::Arc::make_mut(&mut b.style).display = Display::TableHeaderCell;
-            std::sync::Arc::make_mut(&mut b.style).font_weight = FontWeight::Bold;
-            std::sync::Arc::make_mut(&mut b.style).text_align = TextAlign::Center;
-            std::sync::Arc::make_mut(&mut b.style).padding_top = CssLength::Px(4.0);
-            std::sync::Arc::make_mut(&mut b.style).padding_bottom = CssLength::Px(4.0);
-            std::sync::Arc::make_mut(&mut b.style).padding_left = CssLength::Px(8.0);
-            std::sync::Arc::make_mut(&mut b.style).padding_right = CssLength::Px(8.0);
+            std::sync::Arc::make_mut(&mut b.style).box_.display = Display::TableHeaderCell;
+            std::sync::Arc::make_mut(&mut b.style).font.font_weight = FontWeight::Bold;
+            std::sync::Arc::make_mut(&mut b.style).text.text_align = TextAlign::Center;
+            std::sync::Arc::make_mut(&mut b.style).spacing.padding_top = CssLength::Px(4.0);
+            std::sync::Arc::make_mut(&mut b.style).spacing.padding_bottom = CssLength::Px(4.0);
+            std::sync::Arc::make_mut(&mut b.style).spacing.padding_left = CssLength::Px(8.0);
+            std::sync::Arc::make_mut(&mut b.style).spacing.padding_right = CssLength::Px(8.0);
         }
         "td" => {
-            std::sync::Arc::make_mut(&mut b.style).display = Display::TableCell;
-            std::sync::Arc::make_mut(&mut b.style).padding_top = CssLength::Px(4.0);
-            std::sync::Arc::make_mut(&mut b.style).padding_bottom = CssLength::Px(4.0);
-            std::sync::Arc::make_mut(&mut b.style).padding_left = CssLength::Px(8.0);
-            std::sync::Arc::make_mut(&mut b.style).padding_right = CssLength::Px(8.0);
+            std::sync::Arc::make_mut(&mut b.style).box_.display = Display::TableCell;
+            std::sync::Arc::make_mut(&mut b.style).spacing.padding_top = CssLength::Px(4.0);
+            std::sync::Arc::make_mut(&mut b.style).spacing.padding_bottom = CssLength::Px(4.0);
+            std::sync::Arc::make_mut(&mut b.style).spacing.padding_left = CssLength::Px(8.0);
+            std::sync::Arc::make_mut(&mut b.style).spacing.padding_right = CssLength::Px(8.0);
         }
         "dl" => {
-            std::sync::Arc::make_mut(&mut b.style).display = Display::Block;
-            std::sync::Arc::make_mut(&mut b.style).margin_top = CssLength::Em(1.0);
-            std::sync::Arc::make_mut(&mut b.style).margin_bottom = CssLength::Em(1.0);
+            std::sync::Arc::make_mut(&mut b.style).box_.display = Display::Block;
+            std::sync::Arc::make_mut(&mut b.style).spacing.margin_top = CssLength::Em(1.0);
+            std::sync::Arc::make_mut(&mut b.style).spacing.margin_bottom = CssLength::Em(1.0);
         }
         "dd" => {
-            std::sync::Arc::make_mut(&mut b.style).display = Display::Block;
-            std::sync::Arc::make_mut(&mut b.style).margin_left = CssLength::Px(40.0);
+            std::sync::Arc::make_mut(&mut b.style).box_.display = Display::Block;
+            std::sync::Arc::make_mut(&mut b.style).spacing.margin_left = CssLength::Px(40.0);
         }
         "dt" => {
-            std::sync::Arc::make_mut(&mut b.style).display = Display::Block;
+            std::sync::Arc::make_mut(&mut b.style).box_.display = Display::Block;
         }
         "img" => {
-            std::sync::Arc::make_mut(&mut b.style).display = Display::InlineBlock;
+            std::sync::Arc::make_mut(&mut b.style).box_.display = Display::InlineBlock;
         }
         "div" => {
-            std::sync::Arc::make_mut(&mut b.style).display = Display::Block;
+            std::sync::Arc::make_mut(&mut b.style).box_.display = Display::Block;
         }
         _ => {
-            std::sync::Arc::make_mut(&mut b.style).display = Display::Block;
+            std::sync::Arc::make_mut(&mut b.style).box_.display = Display::Block;
         }
     }
     b
@@ -258,9 +258,9 @@ impl<'a> InlineParser<'a> {
         // Reset inline-specific fields for base style
         let mut s = ComputedStyle::default();
         // Inherit font from block for headings etc
-        s.font_size = base_style.font_size;
-        s.font_weight = base_style.font_weight;
-        s.font_style = base_style.font_style;
+        s.font.font_size = base_style.font.font_size.clone();
+        s.font.font_weight = base_style.font.font_weight;
+        s.font.font_style = base_style.font.font_style;
         self.parse_inner(block, text, s);
     }
 
@@ -304,9 +304,9 @@ impl<'a> InlineParser<'a> {
                         code
                     };
                     let mut code_style = style.clone();
-                    code_style.font_family = "monospace".to_string();
-                    code_style.font_weight = FontWeight::Normal;
-                    code_style.font_style = FontStyle::Normal;
+                    code_style.font.font_family = "monospace".to_string();
+                    code_style.font.font_weight = FontWeight::Normal;
+                    code_style.font.font_style = FontStyle::Normal;
                     append_run(block, code, code_style);
                     pos = close_pos + ticks;
                 } else {
@@ -324,7 +324,7 @@ impl<'a> InlineParser<'a> {
                     let close_pos = pos + 2 + rel;
                     flush_accum(&mut accum, block, &style);
                     let mut hl_style = style.clone();
-                    hl_style.background_color = Color::rgb(255, 255, 0);
+                    hl_style.background.background_color = Color::rgb(255, 255, 0);
                     block
                         .data
                         .insert("md-highlight".to_string(), "true".to_string());
@@ -345,7 +345,7 @@ impl<'a> InlineParser<'a> {
                         flush_accum(&mut accum, block, &style);
                         let fn_id = &text[pos + 2..close_pos];
                         let mut fn_style = style.clone();
-                        fn_style.color = Color::rgb(0, 0, 238);
+                        fn_style.text.color = Color::rgb(0, 0, 238);
                         let display = format!("[{}]", fn_id);
                         append_run(block, &display, fn_style);
                         block
@@ -374,14 +374,14 @@ impl<'a> InlineParser<'a> {
                             img.data.insert("md-alt".to_string(), alt.to_string());
                             // Load image pixel data (file path or data URL)
                             if let Some((data, w, h)) = load_image_from_src(url, "") {
-                                if img.style.width.is_auto() {
+                                if img.style.box_.width.is_auto() {
                                     crate::css::apply_property(
                                         std::sync::Arc::make_mut(&mut img.style),
                                         "width",
                                         &format!("{}px", w),
                                     );
                                 }
-                                if img.style.height.is_auto() {
+                                if img.style.box_.height.is_auto() {
                                     crate::css::apply_property(
                                         std::sync::Arc::make_mut(&mut img.style),
                                         "height",
@@ -418,8 +418,8 @@ impl<'a> InlineParser<'a> {
                         };
                         let mut link_style = style.clone();
                         link_style.href = url;
-                        link_style.color = Color::rgb(0, 0, 238);
-                        link_style.text_decoration.underline = true;
+                        link_style.text.color = Color::rgb(0, 0, 238);
+                        link_style.box_.text_decoration.underline = true;
                         block
                             .data
                             .insert("md-autolink".to_string(), "true".to_string());
@@ -453,8 +453,8 @@ impl<'a> InlineParser<'a> {
                             }
                             let mut link_style = style.clone();
                             link_style.href = url;
-                            link_style.color = Color::rgb(0, 0, 238);
-                            link_style.text_decoration.underline = true;
+                            link_style.text.color = Color::rgb(0, 0, 238);
+                            link_style.box_.text_decoration.underline = true;
                             let link_text_owned = link_text.to_string();
                             self.parse_inner(block, &link_text_owned, link_style);
                             pos = url_end + 1;
@@ -478,8 +478,8 @@ impl<'a> InlineParser<'a> {
                                 flush_accum(&mut accum, block, &style);
                                 let mut link_style = style.clone();
                                 link_style.href = rlink.url.clone();
-                                link_style.color = Color::rgb(0, 0, 238);
-                                link_style.text_decoration.underline = true;
+                                link_style.text.color = Color::rgb(0, 0, 238);
+                                link_style.box_.text_decoration.underline = true;
                                 block.data.insert("md-ref-link".to_string(), ref_id);
                                 let link_text_owned = link_text.to_string();
                                 self.parse_inner(block, &link_text_owned, link_style);
@@ -502,8 +502,8 @@ impl<'a> InlineParser<'a> {
                             flush_accum(&mut accum, block, &style);
                             let mut link_style = style.clone();
                             link_style.href = rlink.url.clone();
-                            link_style.color = Color::rgb(0, 0, 238);
-                            link_style.text_decoration.underline = true;
+                            link_style.text.color = Color::rgb(0, 0, 238);
+                            link_style.box_.text_decoration.underline = true;
                             block
                                 .data
                                 .insert("md-ref-link".to_string(), link_text.to_string());
@@ -530,8 +530,8 @@ impl<'a> InlineParser<'a> {
                     let close_pos = pos + 3 + rel;
                     flush_accum(&mut accum, block, &style);
                     let mut bi_style = style.clone();
-                    bi_style.font_weight = FontWeight::Bold;
-                    bi_style.font_style = FontStyle::Italic;
+                    bi_style.font.font_weight = FontWeight::Bold;
+                    bi_style.font.font_style = FontStyle::Italic;
                     let inner = &text[pos + 3..close_pos];
                     self.parse_inner(block, inner, bi_style);
                     pos = close_pos + 3;
@@ -546,7 +546,7 @@ impl<'a> InlineParser<'a> {
                     let close_pos = pos + 2 + rel;
                     flush_accum(&mut accum, block, &style);
                     let mut bold_style = style.clone();
-                    bold_style.font_weight = FontWeight::Bold;
+                    bold_style.font.font_weight = FontWeight::Bold;
                     block
                         .data
                         .insert("md-bold-delim".to_string(), delim.to_string());
@@ -564,7 +564,7 @@ impl<'a> InlineParser<'a> {
                     let close_pos = pos + 1 + rel;
                     flush_accum(&mut accum, block, &style);
                     let mut italic_style = style.clone();
-                    italic_style.font_style = FontStyle::Italic;
+                    italic_style.font.font_style = FontStyle::Italic;
                     block
                         .data
                         .insert("md-italic-delim".to_string(), delim_char.to_string());
@@ -581,7 +581,7 @@ impl<'a> InlineParser<'a> {
                     let close_pos = pos + 2 + rel;
                     flush_accum(&mut accum, block, &style);
                     let mut s_style = style.clone();
-                    s_style.text_decoration.strikethrough = true;
+                    s_style.box_.text_decoration.strikethrough = true;
                     let inner = &text[pos + 2..close_pos];
                     self.parse_inner(block, inner, s_style);
                     pos = close_pos + 2;
@@ -1295,13 +1295,13 @@ impl<'a> BlockParser<'a> {
         list.data
             .insert("md-bullet".to_string(), first_item.marker.clone());
         if first_item.ordered {
-            std::sync::Arc::make_mut(&mut list.style).list_style_type = ListStyleType::Decimal;
+            std::sync::Arc::make_mut(&mut list.style).text.list_style_type = ListStyleType::Decimal;
             if first_item.number != 1 {
                 list.data
                     .insert("md-start".to_string(), first_item.number.to_string());
             }
         } else {
-            std::sync::Arc::make_mut(&mut list.style).list_style_type = ListStyleType::Disc;
+            std::sync::Arc::make_mut(&mut list.style).text.list_style_type = ListStyleType::Disc;
         }
 
         let base_indent = first_item.indent;
@@ -1335,7 +1335,7 @@ impl<'a> BlockParser<'a> {
             {
                 let mut item = make_box("li");
                 if first_item.ordered {
-                    std::sync::Arc::make_mut(&mut item.style).list_style_type =
+                    std::sync::Arc::make_mut(&mut item.style).text.list_style_type =
                         ListStyleType::Decimal;
                     std::sync::Arc::make_mut(&mut item.style).list_index = li_info.number;
                 }
@@ -1439,7 +1439,7 @@ impl<'a> BlockParser<'a> {
         for (i, cell_text) in header_cells.iter().enumerate() {
             let mut th = make_box("th");
             if i < alignments.len() {
-                std::sync::Arc::make_mut(&mut th.style).text_align = alignments[i];
+                std::sync::Arc::make_mut(&mut th.style).text.text_align = alignments[i];
             }
             let ip = InlineParser::new(self.refs);
             ip.parse(&mut th, cell_text);
@@ -1457,7 +1457,7 @@ impl<'a> BlockParser<'a> {
             for (i, cell_text) in cells.iter().enumerate() {
                 let mut td = make_box("td");
                 if i < alignments.len() {
-                    std::sync::Arc::make_mut(&mut td.style).text_align = alignments[i];
+                    std::sync::Arc::make_mut(&mut td.style).text.text_align = alignments[i];
                 }
                 let ip = InlineParser::new(self.refs);
                 ip.parse(&mut td, cell_text);
@@ -1563,8 +1563,10 @@ pub fn parse_markdown(markdown: &str) -> Document {
     // and font sizes to h1-h6, p, ul, ol, li, pre, blockquote, table, etc.
     // Without this, layout() wipes every style set by make_box() with ComputedStyle::default().
     doc.stylesheet = ua_stylesheet();
+    // Generated markup, not a doctype-less page: render it in no-quirks mode.
+    doc.quirks = crate::html::doctype::QuirksMode::NoQuirks;
     doc.root.tag = "body".to_string();
-    std::sync::Arc::make_mut(&mut doc.root.style).display = Display::Block;
+    std::sync::Arc::make_mut(&mut doc.root.style).box_.display = Display::Block;
     doc.root.children.clear();
 
     let lines = split_lines(markdown);

@@ -25,13 +25,13 @@ fn serialize_inline(b: &WebCore, block_style: Option<&ComputedStyle>) -> String 
     let mut result = String::new();
 
     let block_is_bold = block_style
-        .map(|s| s.font_weight == FontWeight::Bold)
+        .map(|s| s.font.font_weight == FontWeight::Bold)
         .unwrap_or(false);
     let block_is_italic = block_style
-        .map(|s| s.font_style == FontStyle::Italic)
+        .map(|s| s.font.font_style == FontStyle::Italic)
         .unwrap_or(false);
     let block_is_mono = block_style
-        .map(|s| s.font_family == "monospace")
+        .map(|s| s.font.font_family == "monospace")
         .unwrap_or(false);
 
     let is_autolink = b.data.contains_key("md-autolink");
@@ -44,12 +44,12 @@ fn serialize_inline(b: &WebCore, block_style: Option<&ComputedStyle>) -> String 
             ""
         };
 
-        let is_bold = !block_is_bold && run.style.font_weight == FontWeight::Bold;
-        let is_italic = !block_is_italic && run.style.font_style == FontStyle::Italic;
-        let is_strike = run.style.text_decoration.strikethrough;
-        let is_code = !block_is_mono && run.style.font_family == "monospace";
+        let is_bold = !block_is_bold && run.style.font.font_weight == FontWeight::Bold;
+        let is_italic = !block_is_italic && run.style.font.font_style == FontStyle::Italic;
+        let is_strike = run.style.box_.text_decoration.strikethrough;
+        let is_code = !block_is_mono && run.style.font.font_family == "monospace";
         let is_link = !run.style.href.is_empty();
-        let is_highlight = run.style.background_color == Color::rgb(255, 255, 0)
+        let is_highlight = run.style.background.background_color == Color::rgb(255, 255, 0)
             && b.data.contains_key("md-highlight");
 
         let mut prefix = String::new();
