@@ -67,7 +67,9 @@ impl Checkbox {
             let s = sz * 0.3;
             let (r, g, b, a) = self.colors.foreground;
             paint.set_color_rgba8(r, g, b, a);
-            stroke.width = 2.0;
+            // Chrome 155's check thickens with the box (about 179 ink
+            // pixels in a 40px box); 2px at the 13px default.
+            stroke.width = (sz * 0.14).max(2.0);
             let mut pb = PathBuilder::new();
             pb.move_to(cx - s, cy);
             pb.line_to(cx - s * 0.3, cy + s * 0.7);

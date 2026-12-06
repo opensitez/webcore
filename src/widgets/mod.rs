@@ -69,25 +69,53 @@ impl Default for WidgetColors {
     }
 }
 
-/// Choose the more legible check glyph using WCAG relative luminance over white.
-pub(crate) fn accent_contrast(color: crate::types::Color) -> (u8, u8, u8, u8) {
-    let alpha = color.a as f32 / 255.0;
+/// An `accent-color` composited over white. Chrome 155 paints accents
+/// opaque this way whatever the page behind: a `transparent` accent gives a
+/// white checkbox and a 50% red one (255,127,127), on a black page too.
+pub(crate) fn accent_over_white(color: crate::types::Color) -> crate::types::Color {
+    let a = color.a as u32;
+    let over = |c: u8| ((c as u32 * a + 255 * (255 - a) + 127) / 255) as u8;
+    crate::types::Color::rgb(over(color.r), over(color.g), over(color.b))
+}
+
+fn relative_luminance(color: crate::types::Color) -> f32 {
     let linear = |channel: u8| {
-        let s = channel as f32 / 255.0 * alpha + (1.0 - alpha);
-        if s <= 0.04045 {
-            s / 12.92
-        } else {
-            ((s + 0.055) / 1.055).powf(2.4)
-        }
+        let s = channel as f32 / 255.0;
+        if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
     };
-    let luminance = 0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b);
-    let black_contrast = (luminance + 0.05) / 0.05;
-    let white_contrast = 1.05 / (luminance + 0.05);
-    if black_contrast >= white_contrast {
-        (0, 0, 0, 255)
-    } else {
-        (255, 255, 255, 255)
-    }
+    0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+}
+
+/// WCAG contrast ratio between the accent (composited over white) and an
+/// opaque colour.
+pub(crate) fn accent_contrast_with(color: crate::types::Color, against: crate::types::Color) -> f32 {
+    let (a, b) = (relative_luminance(accent_over_white(color)), relative_luminance(against));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// The dark ink Chrome 155 uses on a light accent (#3B3B3B).
+pub(crate) const LIGHT_ACCENT_INK: (u8, u8, u8, u8) = (59, 59, 59, 255);
+
+/// Whether an accent, composited over white, has less than 3:1 contrast with
+/// white (WCAG non-text contrast). Chrome 155 then draws a checkbox's check
+/// and a radio's ring and dot in #3B3B3B: grey 150 (2.96:1) is dark-inked,
+/// grey 140 (3.36:1) and red (4:1) are not.
+pub(crate) fn accent_needs_dark_outline(color: crate::types::Color) -> bool {
+    accent_contrast_with(color, crate::types::Color::WHITE) < 3.0
+}
+
+/// A checked checkbox's check colour: white, or #3B3B3B on a light accent
+/// (Chrome 155; a mid grey such as 140 keeps a white check although black
+/// would contrast more).
+pub(crate) fn accent_contrast(color: crate::types::Color) -> (u8, u8, u8, u8) {
+    if accent_needs_dark_outline(color) { LIGHT_ACCENT_INK } else { (255, 255, 255, 255) }
+}
+
+/// Whether a range input's unfilled track turns dark: Chrome 155 does so
+/// when the accent has under 3:1 contrast with the light track (#EFEFEF),
+/// e.g. grey 140 (2.9:1) but not grey 130 (3.3:1) or red (3.5:1).
+pub(crate) fn accent_needs_dark_track(color: crate::types::Color) -> bool {
+    accent_contrast_with(color, crate::types::Color::rgb(239, 239, 239)) < 3.0
 }
 
 /// Shared helper: draw a rounded rectangle path.

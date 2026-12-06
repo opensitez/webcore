@@ -27,6 +27,12 @@ pub struct Slider {
     pub vertical: bool,
     /// The minimum is at the inline-axis end (`direction: rtl`).
     pub reversed: bool,
+    /// The unfilled track's colour.
+    pub track_color: (u8, u8, u8, u8),
+    /// The unfilled track's 1px border.
+    pub track_border: (u8, u8, u8, u8),
+    /// The filled track's border; `None` mixes the accent 50% with #767676.
+    pub fill_border: Option<(u8, u8, u8, u8)>,
 }
 
 #[cfg(test)]
@@ -80,8 +86,8 @@ mod tests {
                 };
                 assert_eq!(sample(116.0).blue(), 200, "thumb, vertical={vertical} scale={scale}");
                 assert_eq!(sample(144.0).red(), 200, "fill, vertical={vertical} scale={scale}");
-                assert_eq!(sample(40.0).red(), 200);
-                assert_eq!(sample(40.0).green(), 200, "unfilled, vertical={vertical} scale={scale}");
+                assert_eq!(sample(40.0).red(), 239);
+                assert_eq!(sample(40.0).green(), 239, "unfilled, vertical={vertical} scale={scale}");
             }
         }
     }
@@ -104,10 +110,13 @@ impl Slider {
             colors: WidgetColors::default(),
             width: 200.0,
             height: 20.0,
-            track_height: 4.0,
+            track_height: 8.0,
             thumb_radius: 8.0,
             vertical: false,
             reversed: false,
+            track_color: (239, 239, 239, 255),
+            track_border: (178, 178, 178, 255),
+            fill_border: None,
         }
     }
 
@@ -125,21 +134,26 @@ impl Slider {
         // the thumb travels the track's length, inset by its own radius at each
         // end so it stops flush rather than half off the control. Both axes are
         // the same geometry with the roles of width and height exchanged.
+        // Chrome 155: an 8px track with a 1px border and round ends, inset
+        // 1px at each end, under a 16px accent thumb.
         let (track_x, track_y, track_w, track_h) = if self.vertical {
             (
                 x + (self.width - self.track_height) / 2.0,
-                y,
+                y + 1.0,
                 self.track_height,
-                self.height,
+                (self.height - 2.0).max(0.0),
             )
         } else {
             (
-                x,
+                x + 1.0,
                 y + (self.height - self.track_height) / 2.0,
-                self.width,
+                (self.width - 2.0).max(0.0),
                 self.track_height,
             )
         };
+        let radius = self.track_height / 2.0;
+        let mut stroke = Stroke::default();
+        stroke.width = 1.0;
         let travel = if self.vertical {
             self.height
         } else {
@@ -154,9 +168,15 @@ impl Slider {
         };
 
         // Track background
-        paint.set_color_rgba8(200, 200, 200, 255);
-        if let Some(path) = rounded_rect_path(track_x, track_y, track_w, track_h, 2.0) {
+        let (r, g, b, a) = self.track_color;
+        paint.set_color_rgba8(r, g, b, a);
+        if let Some(path) = rounded_rect_path(track_x, track_y, track_w, track_h, radius) {
             pixmap.fill_path(&path, &paint, FillRule::Winding, ts, None);
+        }
+        let (r, g, b, a) = self.track_border;
+        paint.set_color_rgba8(r, g, b, a);
+        if let Some(path) = rounded_rect_path(track_x + 0.5, track_y + 0.5, track_w - 1.0, track_h - 1.0, radius - 0.5) {
+            pixmap.stroke_path(&path, &paint, &stroke, ts, None);
         }
 
         // Filled portion — from the track's start up to the thumb.
@@ -168,7 +188,7 @@ impl Slider {
             thumb_x - x
         };
         let extent = if self.vertical { self.height } else { self.width };
-        let filled = if self.reversed { extent - position } else { position };
+        let filled = (if self.reversed { extent - position } else { position }) - 1.0;
         if filled > 0.0 {
             let (fw, fh) = if self.vertical {
                 (track_w, filled)
@@ -177,8 +197,14 @@ impl Slider {
             };
             let fill_x = if self.reversed && !self.vertical { thumb_x } else { track_x };
             let fill_y = if self.reversed && self.vertical { thumb_y } else { track_y };
-            if let Some(path) = rounded_rect_path(fill_x, fill_y, fw, fh, 2.0) {
+            if let Some(path) = rounded_rect_path(fill_x, fill_y, fw, fh, radius) {
                 pixmap.fill_path(&path, &paint, FillRule::Winding, ts, None);
+            }
+            let mix = |c: u8| ((c as u16 + 118) / 2) as u8;
+            let (r, g, b, a) = self.fill_border.unwrap_or((mix(r), mix(g), mix(b), a));
+            paint.set_color_rgba8(r, g, b, a);
+            if let Some(path) = rounded_rect_path(fill_x + 0.5, fill_y + 0.5, fw - 1.0, fh - 1.0, radius - 0.5) {
+                pixmap.stroke_path(&path, &paint, &stroke, ts, None);
             }
         }
 
@@ -188,16 +214,12 @@ impl Slider {
         if let Some(path) = circle_path(thumb_x, thumb_y, self.thumb_radius) {
             pixmap.fill_path(&path, &paint, FillRule::Winding, ts, None);
         }
-        let (r, g, b, a) = if self.focused {
-            self.colors.focus_ring
-        } else {
-            self.colors.border
-        };
-        paint.set_color_rgba8(r, g, b, a);
-        let mut stroke = Stroke::default();
-        stroke.width = 1.0;
-        if let Some(path) = circle_path(thumb_x, thumb_y, self.thumb_radius) {
-            pixmap.stroke_path(&path, &paint, &stroke, ts, None);
+        if self.focused {
+            let (r, g, b, a) = self.colors.focus_ring;
+            paint.set_color_rgba8(r, g, b, a);
+            if let Some(path) = circle_path(thumb_x, thumb_y, self.thumb_radius) {
+                pixmap.stroke_path(&path, &paint, &stroke, ts, None);
+            }
         }
     }
 

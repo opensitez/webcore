@@ -3,15 +3,17 @@
 use super::WidgetColors;
 use tiny_skia::*;
 
-const INDICATOR_INLINE_FACTOR: f32 = 1.5;
-const LABEL_INSET_FACTOR: f32 = 0.25;
+/// Chrome reserves a fixed 16px beside a closed select's label, whatever the
+/// font size: here a 12px arrow area plus a 2px inset on each side.
+const INDICATOR_INLINE_SIZE: f32 = 12.0;
+const LABEL_INSET: f32 = 2.0;
 
-pub(crate) fn indicator_inline_size(font_px: f32) -> f32 {
-    font_px * INDICATOR_INLINE_FACTOR
+pub(crate) fn indicator_inline_size(_font_px: f32) -> f32 {
+    INDICATOR_INLINE_SIZE
 }
 
-pub(crate) fn label_inline_inset(font_px: f32) -> f32 {
-    font_px * LABEL_INSET_FACTOR
+pub(crate) fn label_inline_inset(_font_px: f32) -> f32 {
+    LABEL_INSET
 }
 
 pub struct Select {
