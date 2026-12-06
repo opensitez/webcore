@@ -158,6 +158,17 @@ pub(crate) fn retained_svg_document_bytes(
                         work.push(Work::Document(child));
                     }
                 }
+                if let Some(gradients) = doc.cors_gradient_documents.as_ref()
+                    && seen.insert(std::sync::Arc::as_ptr(gradients) as usize)
+                {
+                    bytes = bytes.saturating_add(std::mem::size_of_val(gradients.as_ref()))
+                        .saturating_add(gradients.capacity().saturating_mul(
+                            std::mem::size_of::<(String, std::sync::Arc<svg::SvgDocument>)>()));
+                    for (source, gradient) in gradients.iter() {
+                        bytes = bytes.saturating_add(source.capacity());
+                        work.push(Work::Document(gradient));
+                    }
+                }
                 if seen.insert(std::sync::Arc::as_ptr(&doc.external_images) as usize) {
                     bytes = bytes.saturating_add(std::mem::size_of_val(&*doc.external_images))
                         .saturating_add(doc.external_images.capacity().saturating_mul(
@@ -346,6 +357,81 @@ fn cached_decoded_image_result_inner(
         in_flight.remove(url);
     }
     decoded
+}
+
+static SHAPE_IMAGE_URLS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Records how image discovery resolved a `shape-outside` URL, so float
+/// layout, which has no base URL, can find the decoded pixels.
+pub(crate) fn register_shape_image_url(raw: &str, resolved: &str) {
+    if let Ok(mut urls) = SHAPE_IMAGE_URLS.lock() && urls.get(raw).is_none_or(|old| old != resolved) {
+        if urls.len() > 4096 { urls.clear(); }
+        urls.insert(raw.to_string(), resolved.to_string());
+    }
+}
+
+/// The decoded pixels of a `shape-outside` URL, if discovery fetched them;
+/// `data:` URLs decode here on first use.
+pub(crate) fn shape_image_pixels(raw: &str) -> Option<html::DecodedImage> {
+    if raw.trim_start().starts_with("data:") {
+        return cached_decoded_image_result(raw.trim(), None).ok();
+    }
+    let resolved = SHAPE_IMAGE_URLS.lock().ok()?.get(raw).cloned()?;
+    cached_decoded_image_ready(&resolved)
+}
+
+/// css-shapes-1 §6: a cross-origin `shape-outside` image is fetched in CORS
+/// mode and shapes the float only once that fetch succeeded (it is then
+/// CORS-same-origin); until then, or when the server does not allow the
+/// document's origin, `shape-outside` acts as `none`. Keyed by resolved
+/// URL: `None` while the CORS fetch is pending, `Some(allowed)` after it.
+static SHAPE_IMAGE_CORS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Option<bool>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Records that a `shape-outside` image is cross-origin to its document, so
+/// its pixels stay unusable for the shape until a CORS fetch allows them.
+pub(crate) fn register_cross_origin_shape_image(resolved: &str) {
+    if let Ok(mut states) = SHAPE_IMAGE_CORS.lock() {
+        if states.len() > 4096 { states.clear(); }
+        states.entry(resolved.to_string()).or_insert(None);
+    }
+}
+
+/// The outcome of a cross-origin shape image's CORS fetch.
+pub(crate) fn set_shape_image_cors(resolved: &str, allowed: bool) {
+    if let Ok(mut states) = SHAPE_IMAGE_CORS.lock() {
+        states.insert(resolved.to_string(), Some(allowed));
+    }
+}
+
+/// `None`: not registered as cross-origin (same-origin, local, `data:`);
+/// `Some(None)`: CORS fetch pending; `Some(Some(allowed))`: decided.
+pub(crate) fn shape_image_cors_state(resolved: &str) -> Option<Option<bool>> {
+    SHAPE_IMAGE_CORS.lock().ok()?.get(resolved).copied()
+}
+
+/// Whether the pixels of a `shape-outside` URL (as written) may shape the
+/// float: same-origin always, cross-origin only after an allowing CORS
+/// fetch.
+pub(crate) fn shape_image_usable(raw: &str) -> bool {
+    let raw = raw.trim();
+    if raw.starts_with("data:") { return true; }
+    let Some(resolved) = SHAPE_IMAGE_URLS.lock().ok().and_then(|urls| urls.get(raw).cloned()) else { return true };
+    !matches!(shape_image_cors_state(&resolved), Some(None) | Some(Some(false)))
+}
+
+/// Publishes pixels decoded outside `cached_decoded_image_result` (a CORS
+/// shape fetch) to the decoded-image cache.
+pub(crate) fn publish_decoded_image(url: &str, decoded: html::DecodedImage) {
+    if let Ok(mut cache) = DECODED_IMAGE_CACHE.lock() {
+        cache.insert(url.to_string(), decoded);
+    }
+}
+
+/// Whether a decode of `url` is running (`cached_decoded_image_result`).
+pub(crate) fn decode_in_flight(url: &str) -> bool {
+    DECODED_IMAGE_IN_FLIGHT.lock().is_ok_and(|in_flight| in_flight.contains_key(url))
 }
 
 pub(crate) fn cached_decoded_image_ready(url: &str) -> Option<html::DecodedImage> {

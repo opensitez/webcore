@@ -107,13 +107,32 @@ fn decode_png_rows<R: Read>(
     on_dimensions: &mut impl FnMut(u32, u32),
     on_preview: &mut impl FnMut(DecodedImage),
 ) -> Result<Option<DecodedImage>, String> {
+    let capture = source.clone();
     let mut decoder = png::Decoder::new(BufReader::new(source));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().map_err(|error| error.to_string())?;
     let (width, height) = (reader.info().width, reader.info().height);
+    // css-images-3 §5.3: the EXIF block precedes the image data, so the
+    // bytes read up to the first IDAT already give the orientation, and the
+    // header size and every preview are oriented like the final image.
+    let orientation = captured_exif_orientation(&capture);
     if width > 0 && height > 0 {
-        on_dimensions(width, height);
+        let (w, h) = oriented_size(width, height, orientation);
+        on_dimensions(w, h);
     }
+    let mut on_preview = |decoded: DecodedImage| on_preview(match decoded {
+        DecodedImage::Raster(pixels, w, h) => {
+            let (pixels, w, h) = super::apply_exif_orientation(pixels, w, h, orientation);
+            DecodedImage::Raster(pixels, w, h)
+        }
+        other => other,
+    });
+    let finish = |pixels: Vec<u8>| {
+        let raw = (Arc::new(pixels), width, height);
+        let (pixels, w, h) = super::apply_exif_orientation(raw.0.clone(), width, height, orientation);
+        super::remember_unoriented_raster(&pixels, raw, orientation);
+        DecodedImage::Raster(pixels, w, h)
+    };
     let (color, depth) = reader.output_color_type();
     if reader.info().is_animated()
         || depth != png::BitDepth::Eight
@@ -149,7 +168,7 @@ fn decode_png_rows<R: Read>(
             }
         }
         reader.finish().map_err(|error| error.to_string())?;
-        return Ok(Some(DecodedImage::Raster(Arc::new(pixels), width, height)));
+        return Ok(Some(finish(pixels)));
     }
     let preview_count = if (width as u64) * (height as u64) > 1024 * 1024 {
         1
@@ -179,7 +198,16 @@ fn decode_png_rows<R: Read>(
         }
     }
     reader.finish().map_err(|error| error.to_string())?;
-    Ok(Some(DecodedImage::Raster(Arc::new(pixels), width, height)))
+    Ok(Some(finish(pixels)))
+}
+
+/// The EXIF orientation of the bytes captured so far (1 when none is known yet).
+fn captured_exif_orientation<R: Read>(capture: &CapturingReader<R>) -> u8 {
+    capture.0.lock().map_or(1, |state| super::exif_orientation(&state.bytes))
+}
+
+fn oriented_size(width: u32, height: u32, orientation: u8) -> (u32, u32) {
+    if (5..=8).contains(&orientation) { (height, width) } else { (width, height) }
 }
 
 fn adam7_preview_rows(width: u32, height: u32) -> Vec<usize> {
@@ -571,6 +599,8 @@ fn decode_reader_with_previews_and_bytes<R: Read>(
             && let Some((width, height)) = decoder.dimensions()
             && let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height))
         {
+            // The APP1 EXIF segment precedes the frame header.
+            let (width, height) = oriented_size(width, height, captured_exif_orientation(&capture));
             on_dimensions(width, height);
         }
     } else if prefix.starts_with(b"GIF87a") || prefix.starts_with(b"GIF89a") {
@@ -636,10 +666,12 @@ pub(crate) fn fetch_decode_with_previews_cached(
     if let Some(cache_dir) = cache_dir
         && let Some(bytes) = crate::loading::cached_bytes_if_present(url, cache_dir)
     {
+        crate::network_log::Request::new("image", url, "cache").finish(bytes.len(), None);
         return decode_cached_with_dimensions(bytes, on_dimensions)
             .map_err(|error| format!("cached image decode failed for {url}: {error}"));
     }
     let profile_epoch = crate::profile::is_enabled().then(crate::profile::epoch);
+    let mut request = crate::network_log::Request::new("image", url, "network");
     let fetch = |client: &reqwest::blocking::Client| {
         let started = profile_epoch.map(|_| std::time::Instant::now());
         let response = client
@@ -657,7 +689,8 @@ pub(crate) fn fetch_decode_with_previews_cached(
             crate::profile::record_for(epoch, crate::profile::Phase::ImageFetch, elapsed);
             crate::profile::record_resource_for(epoch, "image", url, "network-headers", 0, elapsed);
         }
-        let response = response.map_err(|error| (error.to_string(), true))?;
+        let response = response.map_err(|error| (crate::http_error_message(&error), true))?;
+        request.response(&response);
         if !response.status().is_success() {
             return Err((format!("HTTP {}", response.status()), false));
         }
@@ -668,16 +701,22 @@ pub(crate) fn fetch_decode_with_previews_cached(
         Err((_, true)) if url.starts_with("https://") => fetch(&crate::http_client_lenient()),
         Err(error) => Err(error),
     }
-    .map_err(|(error, _)| error)?;
-    let (decoded, bytes) = if let Some(epoch) = profile_epoch {
+    .map_err(|(error, _)| error);
+    let response = match response {
+        Ok(response) => response,
+        Err(error) => { request.finish(0, Some(&error)); return Err(error); }
+    };
+    let result = if let Some(epoch) = profile_epoch {
         let response = NetworkBodyReader::new(response, |bytes, elapsed| {
             crate::profile::record_for(epoch, crate::profile::Phase::ImageFetch, elapsed);
             crate::profile::record_resource_for(epoch, "image", url, "network-body", bytes, elapsed);
         });
-        decode_reader_with_previews_and_bytes(response, on_dimensions, on_preview)?
+        decode_reader_with_previews_and_bytes(response, on_dimensions, on_preview)
     } else {
-        decode_reader_with_previews_and_bytes(response, on_dimensions, on_preview)?
+        decode_reader_with_previews_and_bytes(response, on_dimensions, on_preview)
     };
+    request.finish(result.as_ref().map_or(0, |(_, bytes)| bytes.len()), result.as_ref().err().map(String::as_str));
+    let (decoded, bytes) = result?;
     if let Some(cache_dir) = cache_dir {
         crate::loading::cache_fetched_bytes(url, cache_dir, bytes);
     }
@@ -827,6 +866,40 @@ mod tests {
         let new_error = decode_reader_with_previews_and_bytes(reader, |_, _| {}, |_| {}).err().unwrap();
         assert_eq!(new_error, old_error);
         assert_eq!(records.get(), 1, "decode errors still flush body reads");
+    }
+
+    /// css-images-3 §5.3: streamed EXIF images report oriented header sizes,
+    /// previews and final pixels (orientation 6 turns 3×2 into 2×3), and the
+    /// stored pixels stay available for `image-orientation: none`.
+    #[test]
+    fn streamed_images_report_exif_oriented_sizes_and_previews() {
+        use std::cell::Cell;
+        let tiff = [b'M', b'M', 0, 42, 0, 0, 0, 8, 0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 3, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[255; 24]).unwrap();
+        }
+        let mut chunk = (tiff.len() as u32).to_be_bytes().to_vec();
+        chunk.extend_from_slice(b"eXIf");
+        chunk.extend_from_slice(&tiff);
+        chunk.extend_from_slice(&[0; 4]);
+        bytes.splice(33..33, chunk);
+        assert_eq!(crate::images::exif_orientation(&bytes), 6);
+        let dimensions = Cell::new((0, 0));
+        let previews = std::cell::RefCell::new(Vec::new());
+        let (decoded, _) = decode_reader_with_previews_and_bytes(bytes.as_slice(),
+            |w, h| dimensions.set((w, h)),
+            |preview| if let DecodedImage::Raster(_, w, h) = preview { previews.borrow_mut().push((w, h)); })
+            .unwrap();
+        assert_eq!(dimensions.get(), (2, 3), "header size is oriented");
+        assert!(previews.borrow().iter().all(|size| *size == (2, 3)), "{:?}", previews.borrow());
+        let DecodedImage::Raster(pixels, w, h) = decoded else { panic!("raster") };
+        assert_eq!((w, h), (2, 3));
+        assert_eq!(crate::images::unoriented_raster(&pixels).map(|(_, w, h)| (w, h)), Some((3, 2)));
     }
 
     #[test]

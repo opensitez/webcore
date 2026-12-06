@@ -76,6 +76,10 @@ pub fn resolve_url(src: &str, base_url: &str) -> String {
         return format!("{}{}", dir, src);
     }
     // File or local path
+    #[cfg(any(test, feature = "replay"))]
+    if let Some(path) = crate::replay_runner::resolve_wpt_file_path(src, base_url) {
+        return path;
+    }
     if src.starts_with('/') || base_url.is_empty() {
         return src.to_string();
     }
@@ -158,15 +162,15 @@ pub(crate) fn set_decoded_image_payload_on_node(node: &mut WebCore, decoded: Dec
             node.animated_image_last_tick = Some(std::time::Instant::now());
         }
         DecodedImage::Svg(markup, iw, ih) => {
-            node.svg_document = crate::svg::parse_svg_document(&markup).ok();
+            node.svg_document = crate::svg::parse_svg_document(&markup).ok().map(Box::new);
             set_svg_image_dimensions(node, iw, ih);
         }
         DecodedImage::SvgDocument(doc, iw, ih) => {
-            node.svg_document = Some((*doc).clone());
+            node.svg_document = Some(Box::new((*doc).clone()));
             set_svg_image_dimensions(node, iw, ih);
         }
     }
-    if let Some(doc) = node.svg_document.as_mut() {
+    if let Some(doc) = node.svg_document.as_deref_mut() {
         doc.image_document = true;
         if doc.resource_base.is_none() && !node.resolved_src.is_empty() {
             doc.resource_base = Some(node.resolved_src.clone());
@@ -283,12 +287,18 @@ fn decoded_svg_background_source(
     layer_index: Option<usize>,
     source_key: String,
 ) -> Option<crate::types::SvgBackgroundSource> {
-    let document = match decoded {
+    let mut document = match decoded {
         DecodedImage::SvgDocument(doc, _, _) => doc.clone(),
         DecodedImage::Svg(markup, _, _) =>
             std::sync::Arc::new(crate::svg::parse_svg_document(markup).ok()?),
         _ => return None,
     };
+    // A CSS image is an SVG image document: its root background paints the
+    // image canvas (WPT css-backgrounds `background-image-007`: a sizeless
+    // `<svg style='background: green'>` layer).
+    if !document.image_document {
+        std::sync::Arc::make_mut(&mut document).image_document = true;
+    }
     Some(crate::types::SvgBackgroundSource {
             layer_index,
             animation_eligible: crate::svg::animation::document_has_svg_animations(&document),
@@ -324,7 +334,7 @@ fn authenticate_svg_background_source(node: &mut WebCore, layer_index: Option<us
 
 fn background_url_matches(node: &WebCore, index: Option<usize>, url: &str, base: &str) -> bool {
     let (image_url, image_set) = match index {
-        None => (node.style.background_image_url.as_str(),
+        None => (node.style.background.background_image_url.as_str(),
             node.style.rare().background_image_set_source.as_deref()),
         Some(index) => {
             let Some(layer) = node.style.rare().additional_background_layers.get(index) else { return false; };
@@ -388,9 +398,26 @@ pub fn set_decoded_mask_image_layer_for_url_on_node(
     let image_set = if index == 0 { node.style.rare().mask_image_set_source.is_some() }
         else { node.style.rare().additional_mask_images.get(index - 1)
             .is_some_and(|layer| layer.image_set_source.is_some()) };
+    // css-masking-1 §mask-image: `url(file.svg#id)` is a mask reference only
+    // when `#id` names a `<mask>`; otherwise the document is an image whose
+    // fragment selects `:target` (WPT `mask-image-url-image-hash`).
+    fn names_mask(node: &crate::svg::SvgNode, id: &str) -> Option<bool> {
+        if node.attr("id") == Some(id) {
+            return Some(matches!(node.kind, crate::svg::SvgElementKind::Mask));
+        }
+        node.children.iter().find_map(|child| names_mask(child, id))
+    }
+    let decoded = if !image_set && let DecodedImage::SvgDocument(document, _, _) = &decoded
+        && let Some(fragment) = url.split_once('#').map(|(_, fragment)| fragment)
+        && !fragment.is_empty()
+        && names_mask(&document.root, &String::from_utf8_lossy(&percent_decode_data_url_payload(fragment)))
+            .is_some_and(|mask| !mask)
+    { svg_image_fragment(decoded, url) } else { decoded };
     if !image_set && let DecodedImage::SvgDocument(document, _, _) = &decoded
         && let Some(fragment) = url.split_once('#').map(|(_, fragment)| fragment)
         && !fragment.is_empty()
+        && names_mask(&document.root, &String::from_utf8_lossy(&percent_decode_data_url_payload(fragment)))
+            .is_none_or(|mask| mask)
     {
         let fragment = String::from_utf8_lossy(&percent_decode_data_url_payload(fragment)).into_owned();
         std::sync::Arc::make_mut(node.mask_images.get_or_insert_with(Default::default))
@@ -399,6 +426,11 @@ pub fn set_decoded_mask_image_layer_for_url_on_node(
             }, source_key);
         return true;
     }
+    let vector = match &decoded {
+        DecodedImage::SvgDocument(document, _, _) => Some(document.clone()),
+        DecodedImage::Svg(svg, _, _) => crate::svg::parse_svg_document(svg).ok().map(std::sync::Arc::new),
+        _ => None,
+    };
     let Some((data, width, height)) = decoded_image_pixels_arc(decoded) else {
         return false;
     };
@@ -422,8 +454,9 @@ pub fn set_decoded_mask_image_layer_for_url_on_node(
         height,
         resolution,
     };
-    std::sync::Arc::make_mut(node.mask_images.get_or_insert_with(Default::default))
-        .set_with_source(index, image, source_key);
+    let images = std::sync::Arc::make_mut(node.mask_images.get_or_insert_with(Default::default));
+    images.set_with_source(index, image, source_key);
+    if let Some(document) = vector { images.set_svg_image(index, document); }
     true
 }
 
@@ -473,6 +506,126 @@ pub(crate) fn load_paint_image_from_src(
     decoded_image_pixels_arc(decode_image_bytes_ex(&bytes)?)
 }
 
+/// `paint_image_ready` behind a small shared cache of pixels, for paint
+/// inputs that have no node to hold them (`cross-fade()` inputs, cursor
+/// images): repeated display-list builds and mouse moves get the same `Arc`
+/// (stable identity for platform-cursor caches) instead of rasterizing an
+/// SVG input again. Bounded by entries and bytes, least recently used first
+/// out; misses are not cached, so an image whose decode lands later is found.
+/// Never reads or decodes: the inputs are scheduled as
+/// `PendingImageTarget::PaintInput` and decode on the resource workers.
+pub(crate) fn load_paint_image_cached(
+    src: &str,
+    base_url: &str,
+) -> Option<(std::sync::Arc<Vec<u8>>, u32, u32)> {
+    type Entry = (Box<str>, std::sync::Arc<Vec<u8>>, u32, u32);
+    const MAX_ENTRIES: usize = 16;
+    const MAX_BYTES: usize = 32 << 20;
+    const MAX_KEY_BYTES: usize = 64 << 10;
+    static CACHE: std::sync::Mutex<Vec<Entry>> = std::sync::Mutex::new(Vec::new());
+    let key = if src.starts_with("data:") { std::borrow::Cow::Borrowed(src) }
+        else { std::borrow::Cow::Owned(resolve_url(src, base_url)) };
+    if let Ok(mut cache) = CACHE.lock()
+        && let Some(index) = cache.iter().position(|entry| *entry.0 == *key)
+    {
+        let entry = cache.remove(index);
+        let found = (entry.1.clone(), entry.2, entry.3);
+        cache.push(entry);
+        return Some(found);
+    }
+    let (data, width, height) = paint_image_ready(src, base_url)?;
+    if key.len() <= MAX_KEY_BYTES && data.len() <= MAX_BYTES
+        && let Ok(mut cache) = CACHE.lock()
+    {
+        cache.push((key.as_ref().into(), data.clone(), width, height));
+        let mut bytes: usize = cache.iter().map(|entry| entry.1.len()).sum();
+        while cache.len() > MAX_ENTRIES || bytes > MAX_BYTES {
+            bytes -= cache.remove(0).1.len();
+        }
+    }
+    Some((data, width, height))
+}
+
+/// Test-only count of image decodes (data-URL payload decodes and byte
+/// decodes) on the current thread: paint-only passes must not add any.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static THREAD_IMAGE_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The pixels of a paint input that the resource pipeline already decoded
+/// (`cached_decoded_image_ready` under the scheduler's key,
+/// `resolve_url(src, base_url)`; a `data:` URL is its own key). A
+/// non-blocking lookup: no file read, no `data:` decode, no fetch. An SVG
+/// input rasterizes at its natural size from the cached document, as an
+/// `<img>` SVG does.
+pub(crate) fn paint_image_ready(src: &str, base_url: &str)
+    -> Option<(std::sync::Arc<Vec<u8>>, u32, u32)> {
+    decoded_image_pixels_arc(crate::cached_decoded_image_ready(&resolve_url(src, base_url))?)
+}
+
+/// The vector document of an SVG paint input the resource pipeline already
+/// decoded (cache-only, as `paint_image_ready`), so callers can rasterize it
+/// at its concrete object size instead of its natural size.
+pub(crate) fn paint_svg_document_ready(src: &str, base_url: &str)
+    -> Option<std::sync::Arc<crate::svg::SvgDocument>> {
+    let mut document = match crate::cached_decoded_image_ready(&resolve_url(src, base_url))? {
+        DecodedImage::SvgDocument(document, _, _) => document,
+        DecodedImage::Svg(markup, _, _) => std::sync::Arc::new(crate::svg::parse_svg_document(&markup).ok()?),
+        _ => return None,
+    };
+    if !document.image_document {
+        std::sync::Arc::make_mut(&mut document).image_document = true;
+    }
+    Some(document)
+}
+
+/// The natural size of a decoded image in CSS pixels (an SVG's own
+/// width/height, an animation's intrinsic size).
+pub(crate) fn decoded_natural_size(decoded: &DecodedImage) -> (f32, f32) {
+    match decoded {
+        DecodedImage::Raster(_, w, h) => (*w as f32, *h as f32),
+        DecodedImage::Animated(image) => (image.intrinsic_width as f32, image.intrinsic_height as f32),
+        DecodedImage::Svg(_, w, h) | DecodedImage::SvgDocument(_, w, h) => (*w, *h),
+    }
+}
+
+/// css-images-4 §2.6.1: a `cross-fade()`'s natural size is the weighted
+/// average of its image inputs' natural sizes; colours (and gradients) have
+/// none and do not count. An input that is still loading or failed has no
+/// natural size either, so it is left out until its decode lands (the
+/// completion relayouts a box replaced by the cross-fade). `None` when no
+/// image input is ready. The one rule paint (`display_list_builder`) and
+/// layout (`natural_intrinsic_dimensions`) use; both read only the
+/// decoded-image cache.
+pub(crate) fn cross_fade_natural_size(fade: &crate::css::property_defs::CrossFadeImage, base_url: &str)
+    -> Option<(f32, f32)> {
+    let (mut sum_w, mut sum_h, mut sum_weight) = (0.0f32, 0.0f32, 0.0f32);
+    for (weight, item) in &fade.items {
+        let crate::css::property_defs::CrossFadeItem::Url(url) = item else { continue };
+        let Some(decoded) = crate::cached_decoded_image_ready(&resolve_url(url, base_url)) else { continue };
+        let (w, h) = decoded_natural_size(&decoded);
+        if !(w > 0.0 && h > 0.0) { continue; }
+        sum_w += weight * w;
+        sum_h += weight * h;
+        sum_weight += weight;
+    }
+    (sum_weight > 0.0).then(|| (sum_w / sum_weight, sum_h / sum_weight))
+}
+
+/// The `cross-fade()` replacing a box (`content: cross-fade(...)`), if any.
+/// Boxes whose content is not one image pay `checked_content_image`'s
+/// tests; the `cross-fade(` prefix is only a fast pre-check before the
+/// parse, and the parsed value (as paint parses it, `gradient_image`) decides.
+pub(crate) fn content_cross_fade(node: &WebCore)
+    -> Option<std::sync::Arc<crate::css::property_defs::CrossFadeImage>> {
+    let value = crate::types::checked_content_image(node)?;
+    let image = value.image.as_ref().filter(|image| image.gradient)?;
+    let source = image.url.trim_start();
+    if !source.get(..11).is_some_and(|name| name.eq_ignore_ascii_case("cross-fade(")) { return None; }
+    crate::css::property_defs::gradient_image(source)?.gradient()?.cross_fade.clone()
+}
+
 pub(crate) fn load_decoded_image_from_src(src: &str, base_url: &str) -> Option<DecodedImage> {
     if src.starts_with("data:") {
         let bytes = image_data_url_bytes(src)?;
@@ -485,7 +638,8 @@ pub(crate) fn load_decoded_image_from_src(src: &str, base_url: &str) -> Option<D
         return decode_image_bytes_ex(&bytes).map(|decoded| svg_image_fragment(decoded, &path));
     }
 
-    let bytes = std::fs::read(path.split('#').next().unwrap_or(&path)).ok()?;
+    // Neither the query nor the fragment is part of a file's path.
+    let bytes = std::fs::read(path.split(['#', '?']).next().unwrap_or(&path)).ok()?;
     decode_image_bytes_ex(&bytes).map(|decoded| svg_image_fragment(decoded, &path))
 }
 
@@ -500,7 +654,7 @@ pub(crate) fn same_document_mask_fragment<'a>(url: &'a str, base: &str) -> Optio
 }
 
 pub(crate) fn svg_image_fragment(mut decoded: DecodedImage, url: &str) -> DecodedImage {
-    if let DecodedImage::SvgDocument(document, _, _) = &mut decoded {
+    if let DecodedImage::SvgDocument(document, natural_w, natural_h) = &mut decoded {
         if document.resource_base.as_deref() != Some(url) {
             std::sync::Arc::make_mut(document).resource_base = Some(url.to_owned());
         }
@@ -508,7 +662,33 @@ pub(crate) fn svg_image_fragment(mut decoded: DecodedImage, url: &str) -> Decode
             String::from_utf8_lossy(&percent_decode_data_url_payload(fragment)).into_owned()
         }).filter(|fragment| !fragment.is_empty());
         if document.target_id.as_deref() != target.as_deref() {
-            std::sync::Arc::make_mut(document).target_id = target.map(Into::into);
+            // A spatial media fragment (`#xywh=`) crops the image, which
+            // also gives it the region's natural size.
+            if let Some(fragment) = target.as_deref()
+                && crate::svg::geometry::apply_spatial_media_fragment(std::sync::Arc::make_mut(document), fragment)
+            {
+                (*natural_w, *natural_h) = crate::svg::geometry::intrinsic_size(document).unwrap_or((0.0, 0.0));
+                std::sync::Arc::make_mut(document).target_id = target.map(Into::into);
+            } else {
+                // A `<view>` (or `svgView()`) target replaces the root's
+                // `viewBox`, so the natural ratio follows it (SVG 2 §16.2;
+                // WPT svg/linking `view-viewbox-override`).
+                std::sync::Arc::make_mut(document).target_id = target.map(Into::into);
+                if let Some((w, h)) = crate::svg::geometry::intrinsic_size(document) {
+                    (*natural_w, *natural_h) = (w, h);
+                }
+            }
+        }
+        // css-link-params-1: `env(--name)` in an SVG image reads the
+        // `#param(--name, value)` parameters of its URL, else its fallbacks.
+        let params = document.target_id.as_deref()
+            .and_then(crate::svg::resources::link_parameters_from_fragment).unwrap_or_default();
+        if crate::svg::resources::link_parameters_pending(document) {
+            // Kept unresolved for an embedder's `link-parameters`.
+            let source = std::sync::Arc::new(document.as_ref().clone());
+            let document = std::sync::Arc::make_mut(document);
+            document.link_source = Some(source);
+            crate::svg::resources::apply_link_parameters(document, &params);
         }
     }
     decoded
@@ -528,7 +708,13 @@ fn load_image_data_url(src: &str) -> Option<(Vec<u8>, u32, u32)> {
 }
 
 pub(crate) fn image_data_url_bytes(src: &str) -> Option<Vec<u8>> {
-    // data:image/png;base64,<data> or data:image/svg+xml,<percent-encoded markup>
+    #[cfg(test)]
+    THREAD_IMAGE_DECODES.with(|count| count.set(count.get() + 1));
+    data_url_parts(src).map(|(_, bytes)| bytes)
+}
+
+/// Return the MIME header and decoded bytes of a data URL.
+pub(crate) fn data_url_parts(src: &str) -> Option<(&str, Vec<u8>)> {
     let (header, encoded) = src.strip_prefix("data:")?.split_once(',')?;
     let header = header.trim_end_matches(['\t', '\n', '\x0c', '\r', ' ']);
     let is_base64 = header.get(header.len().saturating_sub(6)..)
@@ -536,11 +722,12 @@ pub(crate) fn image_data_url_bytes(src: &str) -> Option<Vec<u8>> {
         && header[..header.len().saturating_sub(6)]
             .trim_end_matches(['\t', '\n', '\x0c', '\r', ' ']).ends_with(';');
     if !is_base64 {
-        return Some(percent_decode_data_url_payload(encoded));
+        return Some((header, percent_decode_data_url_payload(encoded)));
     }
     // Fetch percent-decodes the body before Infra's forgiving base64 decode.
     let decoded = percent_decode_data_url_payload(encoded);
-    base64_decode(std::str::from_utf8(&decoded).ok()?)
+    let media_type = header[..header.len() - 6].trim_end_matches(['\t', '\n', '\x0c', '\r', ' ']);
+    Some((media_type.strip_suffix(';')?, base64_decode(std::str::from_utf8(&decoded).ok()?)?))
 }
 
 fn percent_decode_data_url_payload(s: &str) -> Vec<u8> {
@@ -595,6 +782,36 @@ pub struct AnimatedImage {
     pub source_bytes: Option<std::sync::Arc<Vec<u8>>>,
     pub fully_decoded: bool,
     pub(crate) pending_decode: Option<std::sync::Arc<std::sync::OnceLock<AnimatedImage>>>,
+    pub(crate) _live: LiveAnimatedImage,
+}
+
+static LIVE_ANIMATED_IMAGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Counts every live `AnimatedImage` in the process. A zero count proves no
+/// document holds an animatable image, so presence and deadline walks return
+/// without visiting the tree.
+#[derive(Debug)]
+pub(crate) struct LiveAnimatedImage(());
+
+impl Default for LiveAnimatedImage {
+    fn default() -> Self {
+        LIVE_ANIMATED_IMAGES.fetch_add(1, std::sync::atomic::Ordering::Release);
+        Self(())
+    }
+}
+
+impl Clone for LiveAnimatedImage {
+    fn clone(&self) -> Self { Self::default() }
+}
+
+impl Drop for LiveAnimatedImage {
+    fn drop(&mut self) {
+        LIVE_ANIMATED_IMAGES.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+pub(crate) fn animated_images_live() -> bool {
+    LIVE_ANIMATED_IMAGES.load(std::sync::atomic::Ordering::Acquire) > 0
 }
 
 impl AnimatedImage {
@@ -624,6 +841,8 @@ fn decode_image_bytes_ex_with_source(
     source_bytes: Option<std::sync::Arc<Vec<u8>>>,
 ) -> Result<DecodedImage, String> {
     let _profile_decode = crate::profile::span(crate::profile::Phase::ImageDecode);
+    #[cfg(test)]
+    THREAD_IMAGE_DECODES.with(|count| count.set(count.get() + 1));
     if (bytes.starts_with(b"\x89PNG\r\n\x1a\n")
         || bytes.starts_with(b"GIF87a")
         || bytes.starts_with(b"GIF89a")
@@ -634,11 +853,12 @@ fn decode_image_bytes_ex_with_source(
             return Ok(DecodedImage::Animated(animated));
         }
         if let Some(frame) = animated.frames.first() {
-            return Ok(DecodedImage::Raster(
-                frame.pixels.clone(),
-                animated.width,
-                animated.height,
-            ));
+            let raw = (frame.pixels.clone(), animated.width, animated.height);
+            let orientation = exif_orientation(bytes);
+            let (pixels, width, height) = apply_exif_orientation(
+                frame.pixels.clone(), animated.width, animated.height, orientation);
+            remember_unoriented_raster(&pixels, raw, orientation);
+            return Ok(DecodedImage::Raster(pixels, width, height));
         }
     }
 
@@ -647,7 +867,13 @@ fn decode_image_bytes_ex_with_source(
         Ok(image) => {
             let surface = image.into_surface().map_err(|error| format!("invalid decoded raster: {error:?}"))?;
             let (width, height) = surface.dimensions();
-            return Ok(DecodedImage::Raster(surface.into_pixels(), width, height));
+            let raw_pixels = surface.into_pixels();
+            let raw = (raw_pixels.clone(), width, height);
+            let orientation = exif_orientation(bytes);
+            let (pixels, width, height) = apply_exif_orientation(
+                raw_pixels, width, height, orientation);
+            remember_unoriented_raster(&pixels, raw, orientation);
+            return Ok(DecodedImage::Raster(pixels, width, height));
         }
         Err(error) => error.to_string(),
     };
@@ -659,8 +885,18 @@ fn decode_image_bytes_ex_with_source(
     // SVG: return the markup for deferred rasterization at paint time
     if let Ok(svg_str) = std::str::from_utf8(bytes) {
         let trimmed = svg_str.trim_start();
-        if trimmed.starts_with('<') && (trimmed.contains("<svg") || trimmed.starts_with("<?xml")) {
-            let doc = crate::svg::parse_svg_document(svg_str).map_err(|error| format!("SVG decode failed: {error:?}"))?;
+        // An XML resource whose root is not `<svg>` may still hold SVG
+        // elements a `<use>` references (WPT svg/struct
+        // `use-external-resource-no-svg-root`); it has no natural size and
+        // its foreign root renders nothing.
+        if trimmed.starts_with('<') && (trimmed.contains("<svg") || trimmed.starts_with("<?xml")
+            || trimmed.contains("\"http://www.w3.org/2000/svg\"")) {
+            let mut doc = crate::svg::parse_svg_document(svg_str).map_err(|error| format!("SVG decode failed: {error:?}"))?;
+            // Its `data:` references are self-contained: decode them with the
+            // image (on the resource workers), as paint reads only attached
+            // or cached resources.
+            crate::svg::resources::attach_data_url_resources(&mut doc);
+            crate::svg::resources::attach_image_fonts(&mut doc);
             let (iw, ih) = crate::svg::geometry::intrinsic_size(&doc).unwrap_or((0.0, 0.0));
             return Ok(DecodedImage::SvgDocument(std::sync::Arc::new(doc), iw, ih));
         }
@@ -699,6 +935,316 @@ pub fn decoded_image_pixels_arc(
                 .map(|(data, w, h)| (std::sync::Arc::new(data), w, h))
         }
     }
+}
+
+/// css-images-3 §5.3 `image-orientation: from-image` (the initial value):
+/// the EXIF orientation (TIFF tag 0x0112) of a JPEG `APP1`, PNG `eXIf` or
+/// WebP `EXIF` block, 1 (as stored) when absent or malformed.
+pub(crate) fn exif_orientation(bytes: &[u8]) -> u8 {
+    fn tiff_orientation(tiff: &[u8]) -> Option<u8> {
+        let little = match tiff.get(..2)? { b"II" => true, b"MM" => false, _ => return None };
+        let u16_at = |at: usize| tiff.get(at..at + 2).map(|b| if little { u16::from_le_bytes([b[0], b[1]]) }
+            else { u16::from_be_bytes([b[0], b[1]]) });
+        let u32_at = |at: usize| tiff.get(at..at + 4).map(|b| if little { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) }
+            else { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) });
+        if u16_at(2)? != 42 { return None; }
+        let ifd = u32_at(4)? as usize;
+        let count = u16_at(ifd)? as usize;
+        (0..count.min(512)).find_map(|index| {
+            let entry = ifd + 2 + index * 12;
+            (u16_at(entry)? == 0x0112 && u16_at(entry + 2)? == 3).then(|| u16_at(entry + 8)).flatten()
+        }).and_then(|value| u8::try_from(value).ok()).filter(|value| (1..=8).contains(value))
+    }
+    let strip_exif_header = |data: &[u8]| -> Option<u8> {
+        tiff_orientation(data.strip_prefix(b"Exif\0\0").unwrap_or(data))
+    };
+    let found = if bytes.starts_with(&[0xff, 0xd8]) {
+        let mut at = 2;
+        let mut found = None;
+        while at + 4 <= bytes.len() && bytes[at] == 0xff {
+            let marker = bytes[at + 1];
+            if marker == 0xd8 || (0xd0..=0xd7).contains(&marker) || marker == 0x01 { at += 2; continue; }
+            if marker == 0xda || marker == 0xd9 { break; }
+            let length = u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]) as usize;
+            let Some(segment) = bytes.get(at + 4..at + 2 + length) else { break };
+            if marker == 0xe1 && segment.starts_with(b"Exif\0\0") {
+                found = tiff_orientation(&segment[6..]);
+                break;
+            }
+            at += 2 + length;
+        }
+        found
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let mut at = 8;
+        let mut found = None;
+        while at + 8 <= bytes.len() {
+            let length = u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize;
+            let kind = &bytes[at + 4..at + 8];
+            // css-images-3 §5.3 (url-metadata) with PNG 3 §11.3.6.1: EXIF
+            // must precede the image data, so a late `eXIf` is ignored (WPT
+            // `image-orientation-exif-png*`).
+            if kind == b"IEND" || kind == b"IDAT" { break; }
+            if kind == b"eXIf" {
+                found = bytes.get(at + 8..at + 8 + length).and_then(strip_exif_header);
+                break;
+            }
+            // ImageMagick's text-chunk EXIF profile ("Raw profile type
+            // exif"), which Chrome also reads (WPT `image-orientation-exif-png`).
+            if matches!(kind, b"tEXt" | b"zTXt")
+                && bytes.get(at + 8..at + 8 + length).is_some_and(|data| data.starts_with(b"Raw profile type exif\0")
+                    || data.starts_with(b"Raw profile type APP1\0"))
+                && let Some(profile) = png_raw_exif_profile(bytes)
+            {
+                found = strip_exif_header(&profile);
+                break;
+            }
+            at += 12 + length;
+        }
+        found
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        let mut at = 12;
+        let mut found = None;
+        while at + 8 <= bytes.len() {
+            let length = u32::from_le_bytes([bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]]) as usize;
+            if &bytes[at..at + 4] == b"EXIF" {
+                found = bytes.get(at + 8..at + 8 + length).and_then(strip_exif_header);
+                break;
+            }
+            at += 8 + length + (length & 1);
+        }
+        found
+    } else { None };
+    found.unwrap_or(1)
+}
+
+/// The bytes of a PNG's first "Raw profile type exif"/"APP1" text chunk
+/// before the image data: `\n<name>\n <length>\n<hex digits>`.
+fn png_raw_exif_profile(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_ignore_text_chunk(false);
+    let reader = decoder.read_info().ok()?;
+    let info = reader.info();
+    let is_profile = |keyword: &str| keyword == "Raw profile type exif" || keyword == "Raw profile type APP1";
+    let text = info.uncompressed_latin1_text.iter().find(|chunk| is_profile(&chunk.keyword))
+        .map(|chunk| chunk.text.clone())
+        .or_else(|| info.compressed_latin1_text.iter().find(|chunk| is_profile(&chunk.keyword))
+            .and_then(|chunk| chunk.get_text().ok()))?;
+    let mut tokens = text.split_ascii_whitespace();
+    let _name = tokens.next()?;
+    let length: usize = tokens.next()?.parse().ok()?;
+    let digit = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let hex: Vec<u8> = tokens.flat_map(str::bytes).collect();
+    let profile: Vec<u8> = hex.chunks_exact(2).take(length.min(1 << 20))
+        .map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?)).collect::<Option<_>>()?;
+    (profile.len() == length).then_some(profile)
+}
+
+type UnorientedRaster = (std::sync::Arc<Vec<u8>>, u32, u32);
+
+/// EXIF-rotated rasters (keyed by a content fingerprint) to the pixels
+/// as stored in the file, for `image-orientation: none`. Each entry holds a
+/// weak handle to the rotated buffer, so it is pruned once that buffer is dropped.
+/// The entry also keeps the EXIF orientation, so a raw buffer committed for
+/// `none` can be turned back when the style changes to `from-image`.
+/// Keyed by (content fingerprint, buffer address): the EXIF test images of
+/// one picture rotate to identical pixels, so the fingerprint alone made
+/// their entries overwrite each other.
+static UNORIENTED_RASTERS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<
+    (usize, usize), (std::sync::Weak<Vec<u8>>, UnorientedRaster, u8)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Whether any EXIF-rotated raster was decoded in this process, so
+/// [`sync_image_orientation`] can skip its tree walk otherwise.
+static ORIENTED_RASTERS_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn remember_unoriented_raster(oriented: &std::sync::Arc<Vec<u8>>, raw: UnorientedRaster, orientation: u8) {
+    if std::sync::Arc::ptr_eq(oriented, &raw.0) { return; }
+    let Ok(mut map) = UNORIENTED_RASTERS.lock() else { return };
+    ORIENTED_RASTERS_SEEN.store(true, std::sync::atomic::Ordering::Relaxed);
+    if map.len() >= 64 { map.retain(|_, (weak, _, _)| weak.strong_count() > 0); }
+    if map.len() >= 256 { map.clear(); }
+    map.insert((raster_fingerprint(oriented), std::sync::Arc::as_ptr(oriented) as usize),
+        (std::sync::Arc::downgrade(oriented), raw, orientation));
+}
+
+/// The other orientation of a committed buffer, for a changed
+/// `image-orientation`: the stored pixels for `to_none` when `data` is the
+/// EXIF-rotated buffer decoding produced, else the rotated pixels when
+/// `data` is the stored buffer handed out for `none`. Only the very buffers
+/// registered here match (by address), so no other image is ever swapped.
+fn swapped_orientation(data: &std::sync::Arc<Vec<u8>>, to_none: bool) -> Option<UnorientedRaster> {
+    let map = UNORIENTED_RASTERS.lock().ok()?;
+    if to_none {
+        return map.values().find(|(weak, _, _)| std::ptr::eq(weak.as_ptr(), std::sync::Arc::as_ptr(data))
+            && weak.strong_count() > 0).map(|(_, raw, _)| raw.clone());
+    }
+    let (weak, (pixels, width, height), orientation) = map.values()
+        .find(|(_, (pixels, _, _), _)| std::sync::Arc::ptr_eq(pixels, data))?;
+    let (width, height) = (*width, *height);
+    let swapped = if *orientation >= 5 { (height, width) } else { (width, height) };
+    Some(match weak.upgrade() {
+        Some(live) => (live, swapped.0, swapped.1),
+        None => apply_exif_orientation(pixels.clone(), width, height, *orientation),
+    })
+}
+
+/// css-images-3 §5.3: re-commits `<img>`/`<object>` rasters whose
+/// `image-orientation` changed since they were committed (WPT
+/// `image-orientation-from-image-dynamic*`), swapping between the EXIF-
+/// rotated and the stored pixels and marking the box for layout, since
+/// orientations 5–8 swap the natural size. Returns whether any changed.
+pub(crate) fn sync_image_orientation(node: &mut WebCore, base_url: &str) -> bool {
+    if !ORIENTED_RASTERS_SEEN.load(std::sync::atomic::Ordering::Relaxed) { return false; }
+    fn walk(node: &mut WebCore, base_url: &str) -> bool {
+        let mut changed = false;
+        if node.animated_image.is_none()
+            && let Some(data) = node.image_data.clone()
+        {
+            let wants_none = node.style.rare().image_orientation_none
+                && node.native_image_response_origin_clean()
+                    .unwrap_or_else(|| image_orientation_none_applies(&node.resolved_src, base_url));
+            let swap = swapped_orientation(&data, wants_none);
+            if let Some((pixels, width, height)) = swap {
+                // A quarter turn swaps the natural size, which may carry a
+                // density correction, so it is swapped rather than reset.
+                if (node.image_data_width, node.image_data_height) != (width, height) {
+                    std::mem::swap(&mut node.image_width, &mut node.image_height);
+                }
+                node.image_data = Some(pixels);
+                node.image_data_width = width;
+                node.image_data_height = height;
+                crate::dom::mark_layout_dirty(node);
+                changed = true;
+            }
+        }
+        // `content: url()` replacements keep their pixels in the content-image lane.
+        let style_none = node.style.rare().image_orientation_none;
+        if let Some(image) = node.content_image.as_mut()
+            && image.animated_image.is_none()
+            && let Some(data) = image.image_data.clone()
+        {
+            let wants_none = style_none && image_orientation_none_applies(&image.source, base_url);
+            let swap = swapped_orientation(&data, wants_none);
+            if let Some((pixels, width, height)) = swap {
+                if (image.image_data_width, image.image_data_height) != (width, height) {
+                    std::mem::swap(&mut image.image_width, &mut image.image_height);
+                }
+                image.image_data = Some(pixels);
+                image.image_data_width = width;
+                image.image_data_height = height;
+                crate::dom::mark_layout_dirty(node);
+                changed = true;
+            }
+        }
+        for child in &mut node.children {
+            if walk(child, base_url) {
+                node.has_dirty_descendant = true;
+                node.has_dirty_layout_descendant = true;
+                node.layout.intrinsic_dirty = true;
+                changed = true;
+            }
+        }
+        changed
+    }
+    walk(node, base_url)
+}
+
+/// A content key, so pixel buffers that loaders copy into a new `Arc` still match.
+fn raster_fingerprint(pixels: &[u8]) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    pixels.len().hash(&mut hasher);
+    let step = (pixels.len() / 4 / 256).max(1) * 4;
+    for chunk in pixels.chunks(step) { chunk[..chunk.len().min(4)].hash(&mut hasher); }
+    hasher.finish() as usize
+}
+
+/// css-images-3 §5.3 `image-orientation: none`: the pixels as stored in the file,
+/// without the EXIF orientation that decoding applied. Returns `None` when
+/// decoding did not rotate `oriented`.
+pub(crate) fn unoriented_raster(oriented: &std::sync::Arc<Vec<u8>>) -> Option<UnorientedRaster> {
+    let map = UNORIENTED_RASTERS.lock().ok()?;
+    if let Some((_, raw, _)) = map.get(&(raster_fingerprint(oriented), std::sync::Arc::as_ptr(oriented) as usize))
+        .filter(|(weak, _, _)| weak.strong_count() > 0)
+    { return Some(raw.clone()); }
+    // Streaming decodes the same bytes more than once (preview, then final),
+    // so the registered buffer may be a twin of `oriented`. Then the
+    // fingerprint and the pixels (or, for a dropped twin, the pixel count)
+    // have to agree.
+    let key = raster_fingerprint(oriented);
+    let candidates = || map.iter().filter(move |((fingerprint, _), _)| *fingerprint == key).map(|(_, value)| value);
+    candidates().find(|(weak, _, _)| weak.upgrade().is_some_and(|live| live.as_slice() == oriented.as_slice()))
+        .or_else(|| candidates().find(|(weak, raw, _)| weak.strong_count() == 0 && raw.0.len() == oriented.len()))
+        .map(|(_, raw, _)| raw.clone())
+}
+
+/// css-images-3 §5.3 `image-orientation: none` for a content image committing
+/// to `node`: the unrotated pixels when its style says `none`, else `None`.
+/// The value is honoured only for images that are same-origin with the
+/// document; others always use `from-image`. `data:` images count as
+/// same-origin, and so do images in documents without a base URL.
+pub(crate) fn unoriented_for_style(
+    node: &WebCore, decoded: &DecodedImage, url: &str, base_url: &str,
+) -> Option<DecodedImage> {
+    let DecodedImage::Raster(data, _, _) = decoded else { return None };
+    if !node.style.rare().image_orientation_none || !image_orientation_none_applies(url, base_url) {
+        return None;
+    }
+    unoriented_raster(data).map(|(pixels, w, h)| DecodedImage::Raster(pixels, w, h))
+}
+
+/// css-images-3 §5.3: `image-orientation: none` applies to border images
+/// too (WPT `image-orientation-border-image`), which load at paint time;
+/// same-origin only, as for content images.
+pub(crate) fn unoriented_paint_image(
+    orientation_none: bool, (data, width, height): UnorientedRaster, src: &str, base_url: &str,
+) -> UnorientedRaster {
+    if orientation_none && image_orientation_none_applies(&resolve_url(src, base_url), base_url)
+        && let Some(raw) = unoriented_raster(&data)
+    { return raw; }
+    (data, width, height)
+}
+
+pub(crate) fn image_orientation_none_applies(url: &str, base_url: &str) -> bool {
+    if url.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:")) || base_url.is_empty() {
+        return true;
+    }
+    let (Ok(image), Ok(document)) = (reqwest::Url::parse(url), reqwest::Url::parse(base_url)) else {
+        return true;
+    };
+    image.scheme() == document.scheme() && image.host_str() == document.host_str()
+        && image.port_or_known_default() == document.port_or_known_default()
+}
+
+/// Applies EXIF `orientation` (2–8) to premultiplied RGBA `pixels`; 5–8
+/// swap the width and height.
+pub(crate) fn apply_exif_orientation(
+    pixels: std::sync::Arc<Vec<u8>>, width: u32, height: u32, orientation: u8,
+) -> (std::sync::Arc<Vec<u8>>, u32, u32) {
+    if !(2..=8).contains(&orientation) || pixels.len() != width as usize * height as usize * 4 {
+        return (pixels, width, height);
+    }
+    let (w, h) = (width as usize, height as usize);
+    let swap = orientation >= 5;
+    let (ow, oh) = if swap { (h, w) } else { (w, h) };
+    let mut out = vec![0u8; pixels.len()];
+    for iy in 0..h {
+        for ix in 0..w {
+            let (ox, oy) = match orientation {
+                2 => (w - 1 - ix, iy),
+                3 => (w - 1 - ix, h - 1 - iy),
+                4 => (ix, h - 1 - iy),
+                5 => (iy, ix),
+                6 => (h - 1 - iy, ix),
+                7 => (h - 1 - iy, w - 1 - ix),
+                _ => (iy, w - 1 - ix),
+            };
+            let from = (iy * w + ix) * 4;
+            let to = (oy * ow + ox) * 4;
+            out[to..to + 4].copy_from_slice(&pixels[from..from + 4]);
+        }
+    }
+    (std::sync::Arc::new(out), ow as u32, oh as u32)
 }
 
 fn decode_animated_image(
@@ -804,7 +1350,7 @@ where
         frames: out,
         source_bytes: if has_more_frames { source_bytes } else { None },
         fully_decoded,
-        pending_decode: None,
+        pending_decode: None, _live: Default::default(),
     })
 }
 
@@ -834,6 +1380,41 @@ fn resize_animated_frame(buffer: image::RgbaImage, width: u32, height: u32) -> O
 #[cfg(test)]
 mod raster_decode_tests {
     use super::*;
+
+    #[test]
+    fn image_orientation_none_is_ignored_for_cross_origin_images() {
+        // css-images-3 §5.3 (w3c/csswg-drafts#5165): `none` applies only to
+        // same-origin (and `data:`) images; an opaque image still rotates.
+        let raw = (std::sync::Arc::new(vec![1u8, 2, 3, 4, 5, 6, 7, 8]), 2, 1);
+        let (oriented, w, h) = apply_exif_orientation(raw.0.clone(), 2, 1, 6);
+        remember_unoriented_raster(&oriented, raw.clone(), 6);
+        let base = "https://site.example/page.html";
+        let keep = |src: &str| unoriented_paint_image(true, (oriented.clone(), w, h), src, base);
+        assert!(std::sync::Arc::ptr_eq(&keep("img.jpg").0, &raw.0), "same-origin: stored pixels");
+        assert!(std::sync::Arc::ptr_eq(&keep("https://cdn.example/img.jpg").0, &oriented), "cross-origin: rotated");
+        assert!(std::sync::Arc::ptr_eq(&keep("http://site.example/img.jpg").0, &oriented), "other scheme: rotated");
+        assert!(std::sync::Arc::ptr_eq(&unoriented_paint_image(false, (oriented.clone(), w, h), "img.jpg", base).0,
+            &oriented), "from-image");
+    }
+
+    #[test]
+    fn committed_raster_orientation_uses_response_provenance_before_requested_origin() {
+        let base = "https://site.example/";
+        let requested = "https://site.example/image.png";
+        let final_url = "https://cdn.example/image.png";
+        let raw = (std::sync::Arc::new(vec![0, 128, 0, 255, 255, 0, 0, 255]), 2, 1);
+        let (rotated, width, height) = apply_exif_orientation(raw.0.clone(), 2, 1, 6);
+        remember_unoriented_raster(&rotated, raw, 6);
+        let mut node = crate::types::WebCore::new("img");
+        crate::css::apply_property(std::sync::Arc::make_mut(&mut node.style), "image-orientation", "none");
+        node.begin_native_image_request(requested);
+        node.resolved_src = requested.into();
+        set_decoded_image_on_node(&mut node, DecodedImage::Raster(rotated.clone(), width, height));
+        node.record_native_image_response(requested, std::sync::Arc::from(final_url), false);
+        assert!(!sync_image_orientation(&mut node, base));
+        assert!(std::sync::Arc::ptr_eq(node.image_data.as_ref().unwrap(), &rotated));
+        assert_eq!((node.image_data_width, node.image_data_height), (1, 2));
+    }
 
     #[test]
     fn svg_image_fragments_select_sprites_without_changing_shared_source() {
@@ -1071,7 +1652,7 @@ mod svg_decode_tests {
         let mut node = WebCore::new("img");
         set_decoded_image_on_node(&mut node, decoded);
         assert!(crate::svg::animation::document_has_svg_animations(
-            node.svg_document.as_ref().unwrap()
+            node.svg_document.as_deref().unwrap()
         ));
     }
 }
