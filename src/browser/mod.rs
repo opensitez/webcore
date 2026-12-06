@@ -11,6 +11,7 @@ mod newdownloads;
 mod history;
 mod address_suggestions;
 mod link_preview;
+mod tooltip;
 
 pub use document::{BrowserDocument, DocumentRead, DocumentWrite};
 pub use icons::{BrowserIcon, PageIconLoader};
@@ -185,6 +186,10 @@ pub struct BrowserOptions {
     pub width: f32,
     pub height: f32,
     pub chrome: BrowserChrome,
+    /// Show the browser's menu for uncanceled `contextmenu` events.
+    /// Disable for application-owned menus. Pointer and context-menu events
+    /// are still dispatched to the document and guest listeners.
+    pub default_context_menu: bool,
     pub url_overrides: BrowserUrlOverrides,
     pub loading: PageLoadOptions,
     pub debug: BrowserDebugOptions,
@@ -201,6 +206,7 @@ impl Default for BrowserOptions {
             width: 1280.0,
             height: 900.0,
             chrome: BrowserChrome::default(),
+            default_context_menu: true,
             url_overrides: BrowserUrlOverrides::default(),
             loading: PageLoadOptions::default(),
             debug: BrowserDebugOptions::default(),
@@ -256,6 +262,13 @@ impl Browser {
         self.runtime.run()
     }
 }
+
+/// Declare that this process will not present its documents in a window.
+///
+/// The engine runs in-process and shows nothing until a [`Browser`] opens, so
+/// there is nothing to change; the call exists because a browser that keeps
+/// its documents in an external process must know before the first one.
+pub fn set_headless(_headless: bool) {}
 
 /// Run the existing non-windowed inspector service. Standalone GUI clients
 /// should use `Browser`; this service is retained for existing integrations.

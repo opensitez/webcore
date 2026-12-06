@@ -106,6 +106,7 @@ const MENU_INSET: f32 = 8.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MenuAction {
+    Back, Forward, InspectElement(u32),
     NewTab, NewWindow, Reload, Downloads, SavePage, CopyAddress, Inspector, Fullscreen, CloseTab,
     Settings,
 }
@@ -131,9 +132,22 @@ pub(super) struct BrowserMenu {
     dirty: bool,
     height: f32,
     items: Vec<(MenuAction, String, String)>,
+    context_origin: Option<(f32, f32)>,
 }
 
 impl BrowserMenu {
+    pub(super) fn context(x: f32, y: f32, target: u32, viewport_height: f32) -> Self {
+        let mut menu = Self::with_items("PAGE", vec![
+            (MenuAction::Back, "Back".into(), String::new()),
+            (MenuAction::Forward, "Forward".into(), String::new()),
+            (MenuAction::Reload, "Reload".into(), String::new()),
+            (MenuAction::CopyAddress, "Copy page address".into(), String::new()),
+            (MenuAction::InspectElement(target), "Inspect".into(), String::new()),
+        ]);
+        menu.context_origin = Some((x, y.min((viewport_height - menu.height).max(0.0))));
+        menu
+    }
+
     pub(super) fn new() -> Self {
         Self::with_items("WEBCORE", ITEMS.iter().map(|(action, label, shortcut)| (*action, label.to_string(), shortcut.to_string())).collect())
     }
@@ -167,10 +181,13 @@ button:focus{{background:#e6f3f2;color:#096c67;outline:0}}kbd{{font:11px -apple-
         let engine = renderer.layout_engine();
         engine.viewport_h = height;
         engine.layout(&mut document, MENU_WIDTH);
-        Self { document, renderer, pixels: None, selected: None, dirty: true, height, items }
+        Self { document, renderer, pixels: None, selected: None, dirty: true, height, items, context_origin: None }
     }
 
     fn origin(&self, width: f32, chrome_height: f32) -> (f32, f32) {
+        if let Some((x, y)) = self.context_origin {
+            return (x.clamp(0.0, (width - MENU_WIDTH).max(0.0)), y.max(chrome_height));
+        }
         ((width - MENU_WIDTH - MENU_INSET).max(0.0), chrome_height + MENU_INSET)
     }
 
@@ -255,6 +272,176 @@ button:focus{{background:#e6f3f2;color:#096c67;outline:0}}kbd{{font:11px -apple-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn brand_fixture(svg: &str, scale: f32, tiled: bool) -> (Renderer, Document) {
+        let html = format!("<style>body{{margin:0;background:#202124}}svg{{width:32px;height:32px}}</style>{svg}");
+        let mut document = crate::html::parse_html_with_hooks(&html, "about:chrome-brand", |_, _| {});
+        document.device_pixel_ratio = scale;
+        let mut renderer = Renderer::new();
+        renderer.use_tiles = tiled;
+        renderer.set_scale(scale);
+        {
+            let engine = renderer.layout_engine();
+            engine.viewport_h = 48.0;
+            engine.layout(&mut document, 128.0);
+        }
+        renderer.acknowledge_system_font_reflow();
+        renderer.invalidate_display_list();
+        (renderer, document)
+    }
+
+    /// How many pixels differ, their bounds and the largest channel delta.
+    fn pixel_diff_summary(actual: &[u8], expected: &[u8], width: usize) -> String {
+        let (mut count, mut max, mut bounds) = (0usize, 0u8, None::<(usize, usize, usize, usize)>);
+        for (index, (a, e)) in actual.chunks_exact(4).zip(expected.chunks_exact(4)).enumerate() {
+            let delta = a.iter().zip(e).map(|(a, e)| a.abs_diff(*e)).max().unwrap_or(0);
+            if delta == 0 { continue; }
+            count += 1;
+            max = max.max(delta);
+            let (x, y) = (index % width, index / width);
+            bounds = Some(bounds.map_or((x, y, x, y), |(l, t, r, b)| (l.min(x), t.min(y), r.max(x), b.max(y))));
+        }
+        format!("{count} pixels, max delta {max}, bounds {bounds:?}")
+    }
+
+    fn brand_pixels(renderer: &mut Renderer, document: &mut Document, scale: f32) -> Vec<u8> {
+        let mut pixels = Pixmap::new((128.0 * scale) as u32, (48.0 * scale) as u32).unwrap();
+        pixels.fill(tiny_skia::Color::from_rgba8(28, 28, 31, 255));
+        renderer.render(document, &mut pixels, scale);
+        pixels.data().to_vec()
+    }
+
+    #[test]
+    fn actual_static_brand_settles_to_wait_over_stale_flow() {
+        use winit::event_loop::ControlFlow;
+        for scale in [1.0, 2.0] {
+            let (mut renderer, mut document) = brand_fixture(&brand(false), scale, false);
+            let expected = brand_pixels(&mut renderer, &mut document, scale);
+            assert!(!document.needs_animation_frame);
+            assert!(!document.editor.has_focus);
+            for mut flow in [ControlFlow::Poll, ControlFlow::WaitUntil(
+                std::time::Instant::now() + std::time::Duration::from_secs(60))]
+            {
+                assert!(!renderer.collect_document_idle_flow(
+                    &mut flow, Some(&mut document), 128.0, 48.0));
+                assert_eq!(flow, ControlFlow::Wait);
+                assert_eq!(brand_pixels(&mut renderer, &mut document, scale), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn actual_animated_brand_deterministic_samples_match_static_canonical_pixels() {
+        use winit::event_loop::ControlFlow;
+
+        fn reset_svg_epoch(node: &mut crate::WebCore, epoch: std::time::Instant) {
+            if node.svg_document.is_some() {
+                node.svg_animation_start_time = Some(epoch);
+                node.svg_animation_overrides.clear();
+            }
+            for child in &mut node.children { reset_svg_epoch(child, epoch); }
+        }
+
+        assert!(Appearance::default().motion, "preserve the current visual default");
+        let epoch = std::time::Instant::now();
+        for scale in [1.0, 2.0] {
+            for tiled in [false, true] {
+                let (mut renderer, mut document) = brand_fixture(&brand(true), scale, tiled);
+                assert!(document.needs_animation_frame, "initial layout activates the real logo");
+                assert!(!document.editor.has_focus);
+                let mut flow = ControlFlow::Poll;
+                renderer.collect_document_idle_flow(&mut flow, Some(&mut document), 128.0, 48.0);
+                assert!(matches!(flow, ControlFlow::WaitUntil(_)),
+                    "the real logo, without input, requires timed animation work");
+                reset_svg_epoch(&mut document.root, epoch);
+                let mut samples = Vec::new();
+                for (millis, opacity) in [(0, ".2"), (1250, ".45"), (2500, ".7"),
+                    (5000, ".2"), (6250, ".45")]
+                {
+                    let (running, damage) = crate::svg::animation::tick_svg_animations_with_damage(
+                        &mut document.root, epoch + std::time::Duration::from_millis(millis));
+                    assert!(running, "indefinite animation remains active at {millis}ms");
+                    assert!(!damage.is_empty(), "visible logo changes at {millis}ms");
+                    assert!(renderer.invalidate_paint_rects(damage));
+                    renderer.invalidate_paint_only_display_list();
+                    let actual = brand_pixels(&mut renderer, &mut document, scale);
+                    assert!(!document.style_dirty && !document.has_dirty_layout(),
+                        "opacity sampling must remain paint-only");
+
+                    // Independent oracle: the actual asset with no animation and
+                    // its highlight's base opacity set to the expected sample.
+                    let static_svg = brand(false);
+                    let highlight = "stroke=\"#e3f5ff\" stroke-width=\"1\" opacity=\".7\"";
+                    assert_eq!(static_svg.matches(highlight).count(), 1);
+                    let canonical_svg = static_svg.replace(highlight, &format!(
+                        "stroke=\"#e3f5ff\" stroke-width=\"1\" opacity=\"{opacity}\""));
+                    let (mut canonical_renderer, mut canonical_document) =
+                        brand_fixture(&canonical_svg, scale, tiled);
+                    let expected = brand_pixels(&mut canonical_renderer, &mut canonical_document, scale);
+                    assert!(actual == expected,
+                        "canonical pixels differ: DPR={scale} tiled={tiled} time={millis}ms: {}",
+                        pixel_diff_summary(&actual, &expected, (128.0 * scale) as usize));
+                    samples.push(actual);
+                }
+                assert!(samples[0] != samples[1] && samples[1] != samples[2],
+                    "the logo must produce real pixel changes, not just scheduler work");
+                assert!(samples[0] == samples[3] && samples[1] == samples[4],
+                    "the five-second repeat must reproduce canonical pixels");
+            }
+        }
+    }
+
+    #[test]
+    fn animated_brand_samples_patch_the_recorded_raster_exactly() {
+        use winit::event_loop::ControlFlow;
+        let epoch = std::time::Instant::now();
+        for scale in [1.0, 2.0] {
+            for tiled in [false, true] {
+                let (mut renderer, mut document) = brand_fixture(&brand(true), scale, tiled);
+                let mut flow = ControlFlow::Poll;
+                renderer.collect_document_idle_flow(&mut flow, Some(&mut document), 128.0, 48.0);
+                fn reset(node: &mut crate::WebCore, epoch: std::time::Instant) {
+                    if node.svg_document.is_some() {
+                        node.svg_animation_start_time = Some(epoch);
+                        node.svg_animation_overrides.clear();
+                    }
+                    for child in &mut node.children { reset(child, epoch); }
+                }
+                reset(&mut document.root, epoch);
+                crate::svg::animation::tick_svg_animations_with_damage(&mut document.root, epoch);
+                renderer.invalidate_paint_only_display_list();
+                brand_pixels(&mut renderer, &mut document, scale);
+                for (millis, opacity) in [(1250, ".45"), (2500, ".7"), (5000, ".2")] {
+                    let (_, damage) = crate::svg::animation::tick_svg_animations_with_damage(
+                        &mut document.root, epoch + std::time::Duration::from_millis(millis));
+                    assert_eq!(renderer.patch_animated_svg_pixels(&document, &damage, 128.0, 48.0),
+                        Some(true), "sample patched in place: DPR={scale} tiled={tiled} time={millis}ms");
+                    let actual = brand_pixels(&mut renderer, &mut document, scale);
+                    let canonical_svg = brand(false).replace(
+                        "stroke=\"#e3f5ff\" stroke-width=\"1\" opacity=\".7\"",
+                        &format!("stroke=\"#e3f5ff\" stroke-width=\"1\" opacity=\"{opacity}\""));
+                    let (mut canonical_renderer, mut canonical_document) =
+                        brand_fixture(&canonical_svg, scale, tiled);
+                    let expected = brand_pixels(&mut canonical_renderer, &mut canonical_document, scale);
+                    assert!(actual == expected,
+                        "patched pixels differ: DPR={scale} tiled={tiled} time={millis}ms: {}",
+                        pixel_diff_summary(&actual, &expected, (128.0 * scale) as usize));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn context_menu_has_explicit_inspect_action_and_stays_in_viewport() {
+        let mut menu = BrowserMenu::context(790.0, 590.0, 42, 600.0);
+        let (x, y) = menu.origin(800.0, 80.0);
+        assert!(x >= 0.0 && x + MENU_WIDTH <= 800.0);
+        assert!(y >= 80.0 && y + menu.height <= 600.0);
+        let point = menu.control_point("#command-4", 800.0, 80.0).unwrap();
+        assert_eq!(menu.hit(point.0, point.1, 800.0, 80.0), Some(MenuAction::InspectElement(42)));
+        menu.move_selection(false);
+        assert_eq!(menu.selected_action(), Some(MenuAction::InspectElement(42)));
+    }
 
     #[test]
     fn command_menu_selection_and_geometry_are_owned_by_chrome() {

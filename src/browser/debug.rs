@@ -3,6 +3,38 @@ use super::*;
 
 pub(super) type QueuedDebugCommand = (Option<std::time::Instant>, String, mpsc::Sender<String>);
 
+fn paint_dump_text_decoration(value: &crate::renderer::display_list::TextDecoration) -> serde_json::Value {
+    serde_json::json!({
+        "thickness": value.thickness,
+        "thickness_source": format!("{:?}", value.thickness_source),
+        "color": [value.color.r, value.color.g, value.color.b, value.color.a],
+        "style": value.style,
+        "underline_offset": value.underline_offset,
+        "underline_position": format!("{:?}", value.underline_position),
+        "skip_ink": value.skip_ink,
+    })
+}
+
+#[test]
+fn paint_dump_decoration_reports_used_width_and_provenance() {
+    use crate::renderer::display_list::{DecorationThicknessSource, TextDecoration};
+    let value = TextDecoration {
+        thickness: 2.5,
+        thickness_source: DecorationThicknessSource::OwnerFont,
+        color: crate::types::Color::rgba(12, 34, 56, 78),
+        underline_offset: Some(-1.0),
+        skip_ink: true,
+        ..Default::default()
+    };
+    let json = paint_dump_text_decoration(&value);
+    assert_eq!(json["thickness"], 2.5);
+    assert_eq!(json["thickness_source"], "OwnerFont");
+    assert_eq!(json["color"], serde_json::json!([12, 34, 56, 78]));
+    assert_eq!(json["underline_offset"], -1.0);
+    assert_eq!(json["skip_ink"], true);
+    assert!(paint_dump_text_decoration(&TextDecoration::default())["underline_offset"].is_null());
+}
+
 fn paint_dump_list<'a>(
     doc: &Document,
     renderer: &'a mut Renderer,
@@ -102,12 +134,13 @@ fn dbg_font_face(fonts: &mut cosmic_text::FontSystem, id: fontdb::ID,
     });
     if let Some(font) = fonts.get_font(id, weight) {
         let m = font.metrics();
-        let scale = size / f32::from(m.units_per_em);
+        // Raw table values, then what line layout uses (`fonts::em_line_metrics`).
+        let (ascent, descent, leading) = crate::fonts::em_line_metrics(m).unwrap_or_default();
         value["metrics"] = serde_json::json!({
             "units_per_em":m.units_per_em, "ascent":m.ascent,
             "descent":m.descent, "leading":m.leading,
-            "scaled_ascent":m.ascent*scale, "scaled_descent":-m.descent*scale,
-            "scaled_leading":m.leading*scale,
+            "scaled_ascent":ascent*size, "scaled_descent":descent*size,
+            "scaled_leading":leading*size,
         });
     }
     value
@@ -121,20 +154,20 @@ fn dbg_font_node(fonts: &mut cosmic_text::FontSystem, node: &crate::WebCore,
     use crate::layout::inline_layout::{resolve_css_family, stretch_from_percent, weight_from_style};
     let s = &node.style;
     let size = s.font_size_px(root_size, root_size).max(1.0);
-    let family = resolve_css_family(fonts, &s.font_family);
-    let weight = weight_from_style(s.font_weight, &s.rare().font_variation_settings);
-    let style = match s.font_style {
+    let family = resolve_css_family(fonts, &s.font.font_family);
+    let weight = weight_from_style(s.font.font_weight, &s.rare().font_variation_settings);
+    let style = match s.font.font_style {
         crate::types::FontStyle::Italic => cosmic_text::Style::Italic,
         crate::types::FontStyle::Oblique => cosmic_text::Style::Oblique,
         _ => cosmic_text::Style::Normal,
     };
-    let stretch = stretch_from_percent(s.font_stretch);
+    let stretch = stretch_from_percent(s.font.font_stretch);
     let id = fonts.db().query(&fontdb::Query {
         families:&[family.as_family()], weight, style, stretch,
     });
     let selected = id.map(|id| dbg_font_face(fonts, id, weight, size));
     let mut value = serde_json::json!({
-        "node_id":node.node_id, "family":s.font_family, "size":size,
+        "node_id":node.node_id, "family":s.font.computed_family(), "size":size,
         "query":{"family":format!("{:?}",family.as_family()),
             "mapped_family":fonts.db().family_name(&family.as_family()),
             "weight":weight.0,"style":format!("{style:?}"),"stretch":format!("{stretch:?}")},
@@ -150,9 +183,9 @@ fn dbg_font_node(fonts: &mut cosmic_text::FontSystem, node: &crate::WebCore,
             attrs = attrs.font_features((*features).clone());
         }
         let mut buffer = cosmic_text::Buffer::new(fonts, cosmic_text::Metrics::new(size, size));
-        let spans = crate::layout::inline_layout::css_font_spans(fonts, text, &s.font_family, &attrs);
+        let spans = crate::layout::inline_layout::css_font_spans(fonts, text, &s.font.font_family, &attrs);
         for (_, attrs) in &spans { crate::fonts::prepare_variable_weight(fonts, &attrs.as_attrs()); }
-        buffer.set_rich_text(fonts, spans.iter().map(|(text, attrs)| (*text, attrs.as_attrs())),
+        buffer.set_rich_text(spans.iter().map(|(text, attrs)| (*text, attrs.as_attrs())),
             &attrs, cosmic_text::Shaping::Advanced, None);
         buffer.shape_until_scroll(fonts, false);
         let mut face_counts = std::collections::BTreeMap::new();
@@ -227,8 +260,8 @@ mod font_info_tests {
         let mut node = crate::WebCore::new("#text");
         node.text = "a".repeat(2050);
         let style = std::sync::Arc::make_mut(&mut node.style);
-        style.font_family = family;
-        style.font_size = crate::types::CssLength::Px(16.0);
+        style.font.font_family = family;
+        style.font.font_size = crate::types::CssLength::Px(16.0);
         let before = node.style.clone();
         let count = fonts.db().len();
         let value = dbg_font_node(&mut fonts, &node, 16.0, true);
@@ -254,7 +287,7 @@ mod font_info_tests {
         crate::fonts::record_css_face(&mut fonts, id, &declaration);
         let mut node = crate::WebCore::new("#text");
         node.text = "office AV".into();
-        std::sync::Arc::make_mut(&mut node.style).font_family = declaration.family;
+        std::sync::Arc::make_mut(&mut node.style).font.font_family = declaration.family;
         let value = dbg_font_node(&mut fonts, &node, 16.0, true);
         assert_eq!(value["shaping"]["feature_spans"][0]["features"],
             serde_json::json!([{"tag":"kern","value":0},{"tag":"liga","value":0}]));
@@ -499,6 +532,9 @@ pub(super) fn profile_json(limit: usize) -> String {
             )
         })
         .collect();
+    let rejections: Vec<_> = snapshot.rejections.iter()
+        .map(|rejection| serde_json::json!({"stage": rejection.stage, "reason": rejection.reason}))
+        .collect();
     let timeline: Vec<_> = snapshot
         .input_timeline
         .iter()
@@ -513,10 +549,11 @@ pub(super) fn profile_json(limit: usize) -> String {
         })
         .collect();
     format!(
-        r#"{{"ok":true,"elapsed_ms":{:.3},"phases":[{}],"resources":[{}],"group_raster_cache":{},"group_raster_diagnostics":{},"input_timeline_enabled":{},"input_timeline_dropped":{},"input_timeline":{}}}"#,
+        r#"{{"ok":true,"elapsed_ms":{:.3},"phases":[{}],"resources":[{}],"rejections":{},"group_raster_cache":{},"group_raster_diagnostics":{},"input_timeline_enabled":{},"input_timeline_dropped":{},"input_timeline":{}}}"#,
         snapshot.elapsed.as_secs_f64() * 1000.0,
         phases.join(","),
         resources.join(","),
+        serde_json::Value::Array(rejections),
         crate::profile::group_raster_cache_enabled(),
         crate::profile::group_raster_diagnostics_enabled(),
         crate::profile::input_timeline_enabled(),
@@ -666,9 +703,9 @@ mod command_field_tests {
         )).unwrap();
         assert_eq!(result["ok"], true);
         assert_eq!(result["count"], 1);
-        assert_eq!(result["elements"][0]["rects"].as_array().unwrap().len(), 2);
-        assert_eq!(result["elements"][0]["rects"][0]["h"], 30.0);
-        assert_eq!(result["elements"][0]["rects"][1]["h"], 20.0);
+        // One wrapper rect, as Chrome reports: caption 20 + grid 30.
+        assert_eq!(result["elements"][0]["rects"].as_array().unwrap().len(), 1);
+        assert_eq!(result["elements"][0]["rects"][0]["h"], 50.0);
         assert_eq!(view.document().unwrap().layout_generation, generation);
         let missing: serde_json::Value = serde_json::from_str(&crate::inspection::command(
             &mut view, r#"{"cmd":"client-rects"}"#,
@@ -1302,13 +1339,13 @@ pub(super) fn dbg_inspect_json(node: &crate::WebCore) -> String {
         .get("class")
         .map(|v| v.as_str())
         .unwrap_or("");
-    let bg = s.background_color;
+    let bg = s.background.background_color;
     let bg_str = if bg.a > 0 {
         format!("#{:02x}{:02x}{:02x}", bg.r, bg.g, bg.b)
     } else {
         "transparent".to_string()
     };
-    let color_str = format!("#{:02x}{:02x}{:02x}", s.color.r, s.color.g, s.color.b);
+    let color_str = format!("#{:02x}{:02x}{:02x}", s.text.color.r, s.text.color.g, s.text.color.b);
     let mask_image = s.rare().mask_image_url.as_str();
     let svg_child_count = node
         .svg_document
@@ -1344,10 +1381,10 @@ pub(super) fn dbg_inspect_json(node: &crate::WebCore) -> String {
         node.layout.margin_rect.y,
         node.layout.margin_rect.w,
         node.layout.margin_rect.h,
-        dbg_json_escape(&format!("{:?}", s.display)),
-        dbg_json_escape(&format!("{:?}", s.position)),
+        dbg_json_escape(&format!("{:?}", s.box_.display)),
+        dbg_json_escape(&format!("{:?}", s.box_.position)),
         s.font_size_px(16.0, 16.0),
-        dbg_json_escape(&format!("{:?}", s.text_align)),
+        dbg_json_escape(&format!("{:?}", s.text.text_align)),
         dbg_json_escape(&color_str),
         dbg_json_escape(&bg_str),
         node.layout.resolved_margin_top,
@@ -1384,7 +1421,7 @@ pub(super) fn dbg_inspect_json(node: &crate::WebCore) -> String {
 pub(super) fn dbg_svg_metrics_json(root: &crate::WebCore) -> String {
     let mut summary = crate::svg::SvgUnsupportedSummary::default();
     Document::walk_all(root, &mut |node| {
-        if let Some(doc) = node.svg_document.as_ref() {
+        if let Some(doc) = node.svg_document.as_deref() {
             summary.merge(crate::svg::unsupported_summary(doc));
         }
     });
@@ -1440,15 +1477,15 @@ pub(super) fn dbg_computed_json(node: &crate::WebCore) -> String {
         .get("class")
         .map(|v| v.as_str())
         .unwrap_or("");
-    let bg = s.background_color;
+    let bg = s.background.background_color;
     let bg_str = if bg.a > 0 {
         format!("#{:02x}{:02x}{:02x}", bg.r, bg.g, bg.b)
     } else {
         "transparent".to_string()
     };
-    let c = s.color;
+    let c = s.text.color;
     let color_hex = format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b);
-    let oc = s.outline_color;
+    let oc = s.border.outline_color;
     let outline_color_hex = format!("#{:02x}{:02x}{:02x}{:02x}", oc.r, oc.g, oc.b, oc.a);
     let mut buf = String::with_capacity(2048);
     let _ = write!(
@@ -1482,33 +1519,33 @@ pub(super) fn dbg_computed_json(node: &crate::WebCore) -> String {
     let _ = write!(
         buf,
         r#","display":{},"position":{},"float":{}"#,
-        dbg_json_escape(&format!("{:?}", s.display)),
-        dbg_json_escape(&format!("{:?}", s.position)),
-        dbg_json_escape(&format!("{:?}", s.float))
+        dbg_json_escape(&format!("{:?}", s.box_.display)),
+        dbg_json_escape(&format!("{:?}", s.box_.position)),
+        dbg_json_escape(&format!("{:?}", s.box_.float))
     );
     let _ = write!(
         buf,
         r#","visibility":{},"opacity":{:.2}"#,
-        dbg_json_escape(&format!("{:?}", s.visibility)),
-        s.opacity
+        dbg_json_escape(&format!("{:?}", s.text.visibility)),
+        s.effects.opacity
     );
     let _ = write!(
         buf,
         r#","overflow":[{},{}],"box_sizing":{}"#,
-        dbg_json_escape(&format!("{:?}", s.overflow_x)),
-        dbg_json_escape(&format!("{:?}", s.overflow_y)),
-        dbg_json_escape(&format!("{:?}", s.box_sizing))
+        dbg_json_escape(&format!("{:?}", s.box_.overflow_x)),
+        dbg_json_escape(&format!("{:?}", s.box_.overflow_y)),
+        dbg_json_escape(&format!("{:?}", s.box_.box_sizing))
     );
     let _ = write!(
         buf,
         r#","width":{},"height":{}"#,
-        dbg_json_escape(&format!("{:?}", s.width)),
-        dbg_json_escape(&format!("{:?}", s.height))
+        dbg_json_escape(&format!("{:?}", s.box_.width)),
+        dbg_json_escape(&format!("{:?}", s.box_.height))
     );
     let _ = write!(
         buf,
         r#","grid_placement":{{"column":[{},{}],"row":[{},{}],"order":{}}}"#,
-        s.grid_column_start, s.grid_column_end, s.grid_row_start, s.grid_row_end, s.order
+        s.layout.grid_column_start, s.layout.grid_column_end, s.layout.grid_row_start, s.layout.grid_row_end, s.layout.order
     );
     let _ = write!(
         buf,
@@ -1517,16 +1554,16 @@ pub(super) fn dbg_computed_json(node: &crate::WebCore) -> String {
             crate::ComputedStyle::INITIAL_FONT_SIZE_PX,
             crate::ComputedStyle::INITIAL_FONT_SIZE_PX
         ),
-        dbg_json_escape(&format!("{:?}", s.font_weight)),
-        dbg_json_escape(&s.font_family)
+        dbg_json_escape(&format!("{:?}", s.font.font_weight)),
+        dbg_json_escape(s.font.computed_family())
     );
     let _ = write!(
         buf,
         r#","text_align":{},"vertical_align":{},"direction":{},"writing_mode":{}"#,
-        dbg_json_escape(&format!("{:?}", s.text_align)),
-        dbg_json_escape(&format!("{:?}", s.vertical_align)),
-        dbg_json_escape(&format!("{:?}", s.direction)),
-        dbg_json_escape(&format!("{:?}", s.writing_mode))
+        dbg_json_escape(&format!("{:?}", s.text.text_align)),
+        dbg_json_escape(&format!("{:?}", s.box_.vertical_align)),
+        dbg_json_escape(&format!("{:?}", s.text.direction)),
+        dbg_json_escape(&format!("{:?}", s.text.writing_mode))
     );
     let _ = write!(
         buf,
@@ -1537,44 +1574,44 @@ pub(super) fn dbg_computed_json(node: &crate::WebCore) -> String {
     let _ = write!(
         buf,
         r#","outline":{{"width":{},"style":{},"offset":{},"color":{}}}"#,
-        dbg_json_escape(&crate::html::serializer::serialize_length(&s.outline_width)),
-        dbg_json_escape(&format!("{:?}", s.outline_style)),
-        dbg_json_escape(&crate::html::serializer::serialize_length(&s.outline_offset)),
+        dbg_json_escape(&crate::html::serializer::serialize_length(&s.border.outline_width)),
+        dbg_json_escape(&format!("{:?}", s.border.outline_style)),
+        dbg_json_escape(&crate::html::serializer::serialize_length(&s.border.outline_offset)),
         dbg_json_escape(&outline_color_hex)
     );
     let _ = write!(
         buf,
         r#","flex_direction":{},"flex_wrap":{}"#,
-        dbg_json_escape(&format!("{:?}", s.flex_direction)),
-        dbg_json_escape(&format!("{:?}", s.flex_wrap))
+        dbg_json_escape(&format!("{:?}", s.layout.flex_direction)),
+        dbg_json_escape(&format!("{:?}", s.layout.flex_wrap))
     );
     let _ = write!(
         buf,
         r#","flex_grow":{},"flex_shrink":{},"align_items":{},"justify_content":{}"#,
-        s.flex_grow,
-        s.flex_shrink,
+        s.layout.flex_grow,
+        s.layout.flex_shrink,
         dbg_json_escape(&format!("{}{:?}",
-            if s.align_safety & crate::css::property_defs::SAFETY_ALIGN_ITEMS != 0 { "safe " } else { "" },
-            s.align_items)),
+            if s.layout.align_safety & crate::css::property_defs::SAFETY_ALIGN_ITEMS != 0 { "safe " } else { "" },
+            s.layout.align_items)),
         dbg_json_escape(&format!("{}{:?}",
-            if s.align_safety & crate::css::property_defs::SAFETY_JUSTIFY_CONTENT != 0 { "safe " } else { "" },
-            s.justify_content))
+            if s.layout.align_safety & crate::css::property_defs::SAFETY_JUSTIFY_CONTENT != 0 { "safe " } else { "" },
+            s.layout.justify_content))
     );
     let _ = write!(
         buf,
         r#","css_padding":[{},{},{},{}]"#,
-        dbg_json_escape(&format!("{:?}", s.padding_top)),
-        dbg_json_escape(&format!("{:?}", s.padding_right)),
-        dbg_json_escape(&format!("{:?}", s.padding_bottom)),
-        dbg_json_escape(&format!("{:?}", s.padding_left))
+        dbg_json_escape(&format!("{:?}", s.spacing.padding_top)),
+        dbg_json_escape(&format!("{:?}", s.spacing.padding_right)),
+        dbg_json_escape(&format!("{:?}", s.spacing.padding_bottom)),
+        dbg_json_escape(&format!("{:?}", s.spacing.padding_left))
     );
     let _ = write!(
         buf,
         r#","css_margin":[{},{},{},{}]"#,
-        dbg_json_escape(&format!("{:?}", s.margin_top)),
-        dbg_json_escape(&format!("{:?}", s.margin_right)),
-        dbg_json_escape(&format!("{:?}", s.margin_bottom)),
-        dbg_json_escape(&format!("{:?}", s.margin_left))
+        dbg_json_escape(&format!("{:?}", s.spacing.margin_top)),
+        dbg_json_escape(&format!("{:?}", s.spacing.margin_right)),
+        dbg_json_escape(&format!("{:?}", s.spacing.margin_bottom)),
+        dbg_json_escape(&format!("{:?}", s.spacing.margin_left))
     );
     let _ = write!(
         buf,
@@ -1608,7 +1645,7 @@ pub(super) fn dbg_computed_json(node: &crate::WebCore) -> String {
     let _ = write!(
         buf,
         r#","border_collapse":{},"matched_rules":{},"line_count":{}}}"#,
-        s.border_collapse,
+        s.text.border_collapse,
         node.matched_rules.len(),
         node.layout.line_cache.len()
     );
@@ -1672,7 +1709,7 @@ pub(super) fn dbg_match_report_json(doc: &Document, node: &crate::WebCore) -> St
 pub(super) fn dbg_height_dump_json(root: &crate::WebCore, limit: usize) -> String {
     let mut rows: Vec<(f32, String)> = Vec::new();
     fn walk(node: &crate::WebCore, ancestors: &mut Vec<String>, rows: &mut Vec<(f32, String)>) {
-        if matches!(node.style.display, crate::types::Display::None) {
+        if matches!(node.style.box_.display, crate::types::Display::None) {
             return;
         }
         let mr = node.layout.margin_rect;
@@ -1704,10 +1741,10 @@ pub(super) fn dbg_height_dump_json(root: &crate::WebCore, limit: usize) -> Strin
                 dbg_json_escape(id),
                 dbg_json_escape(cls),
                 ancestor_json,
-                dbg_json_escape(&format!("{:?}", node.style.display)),
-                dbg_json_escape(&format!("{:?}", node.style.position)),
-                dbg_json_escape(&format!("{:?}", node.style.overflow_y)),
-                dbg_json_escape(&format!("{:?}", node.style.visibility)),
+                dbg_json_escape(&format!("{:?}", node.style.box_.display)),
+                dbg_json_escape(&format!("{:?}", node.style.box_.position)),
+                dbg_json_escape(&format!("{:?}", node.style.box_.overflow_y)),
+                dbg_json_escape(&format!("{:?}", node.style.text.visibility)),
                 cr.x,
                 cr.y,
                 cr.w,
@@ -1747,7 +1784,7 @@ pub(super) fn dbg_height_dump_json(root: &crate::WebCore, limit: usize) -> Strin
 pub(super) fn dbg_dump_box(depth: usize, node: &crate::WebCore, buf: &mut String) {
     use crate::types::Display;
     use std::fmt::Write;
-    if matches!(node.style.display, Display::None) {
+    if matches!(node.style.box_.display, Display::None) {
         return;
     }
     let indent = "  ".repeat(depth);
@@ -1784,10 +1821,10 @@ pub(super) fn dbg_dump_box(depth: usize, node: &crate::WebCore, buf: &mut String
         tag,
         id,
         cls,
-        node.style.display,
-        node.style.position,
-        node.style.width,
-        node.style.height,
+        node.style.box_.display,
+        node.style.box_.position,
+        node.style.box_.width,
+        node.style.box_.height,
         node.layout.content_rect.x,
         node.layout.content_rect.y,
         node.layout.content_rect.w,
@@ -1899,6 +1936,9 @@ impl BrowserApp {
                         let point = if let Some(selector) = dbg_json_str(line, "selector") {
                             self.address_suggestions.as_ref().and_then(|s| s.control_point(&selector))
                                 .or_else(|| self.chrome_menu.as_ref().and_then(|menu| menu.control_point(&selector, self.width, self.chrome_height)))
+                                .or_else(|| self.inspector_panel.as_ref().filter(|_| self.inspect_mode)
+                                    .and_then(|panel| panel.control_point(&selector))
+                                    .map(|(x,y)| (x + self.page_width(), y + self.chrome_height)))
                                 .or_else(|| self.chrome_doc.as_ref().and_then(|doc| dom::query_selector(&doc.root, &selector))
                                 .map(|node| { let r = node.layout.border_rect; (r.x + r.w / 2.0, r.y + r.h / 2.0) })
                                 )
@@ -1916,6 +1956,11 @@ impl BrowserApp {
                                 self.chrome_pixmap_dirty |= self.chrome_doc.as_mut()
                                     .is_some_and(|document| document.process_pointer_motion((x, y)));
                             }
+                        } else if self.chrome_menu.is_none() && self.inspect_close_hit(x, y) {
+                            self.set_inspector(false);
+                        } else if self.chrome_menu.is_none() && self.inspect_mode
+                            && x >= self.page_width() && y >= self.chrome_height {
+                            self.inspector_click(x - self.page_width(), y - self.chrome_height);
                         } else if let Some(index) = self.address_suggestions.as_ref().and_then(|s| s.hit(x,y)) {
                             let url = self.address_suggestions.as_ref().unwrap().url(index).to_string();
                             self.address_suggestions = None;
@@ -1942,6 +1987,28 @@ impl BrowserApp {
                             }
                             _ => return r#"{"ok":false,"error":"unsupported menu key"}"#.into(),
                         }
+                    }
+                    Some("type") if self.inspect_mode && !self.url_focused
+                        && self.inspector_panel.as_ref().is_some_and(InspectorPanel::editor_focused) => {
+                        for character in dbg_json_str(line, "text").unwrap_or_default().chars() {
+                            let mut event = crate::dom::events::DomEvent::new("keydown", 0);
+                            event.key_code = character as u32;
+                            event.char_code = Some(character);
+                            let action = self.inspector_panel.as_mut().and_then(|panel| panel.keyboard(event));
+                            self.inspector_action(action);
+                        }
+                    }
+                    Some("key") | Some("select-all") if self.inspect_mode && !self.url_focused
+                        && self.inspector_panel.as_ref().is_some_and(InspectorPanel::editor_focused) => {
+                        let key = dbg_json_str(line, "key").unwrap_or_default();
+                        let mut event = crate::dom::events::DomEvent::new("keydown", 0);
+                        event.key_code = if action.as_deref() == Some("select-all") { 65 } else {
+                            match key.as_str() { "Enter" => 13, "Escape" => 27, "Backspace" => 8, "Delete" => 46,
+                                "ArrowLeft" => 37, "ArrowRight" => 39, "ArrowUp" => 38, "ArrowDown" => 40, "Tab" => 9, _ => 0 }
+                        };
+                        event.ctrl_key = action.as_deref() == Some("select-all");
+                        let action = self.inspector_panel.as_mut().and_then(|panel| panel.keyboard(event));
+                        self.inspector_action(action);
                     }
                     Some("type") if self.url_focused => {
                         for ch in dbg_json_str(line, "text").unwrap_or_default().chars() {
@@ -2032,8 +2099,10 @@ impl BrowserApp {
                     .as_ref()
                     .and_then(|doc| doc.query_selector("#url-input").map(|id| doc.value(id)));
                 format!(
-                    r#"{{"ok":true,"active":{},"address":{},"displayed_address":{},"focused":{},"tabs":[{}],"controls":[{}],"menu":{},"suggestions":{},"selection":{},"link_destination":{}}}"#,
+                    r#"{{"ok":true,"active":{},"inspector":{},"address":{},"displayed_address":{},"focused":{},"tabs":[{}],"controls":[{}],"menu":{},"suggestions":{},"selection":{},"link_destination":{}}}"#,
                     self.active,
+                    serde_json::json!({"open":self.inspect_mode,"target":self.inspect_node,
+                        "close_point":[self.width - 16.0, self.chrome_height + 16.0]}),
                     json_quote(&self.url_text),
                     displayed_address
                         .as_deref()
@@ -2069,7 +2138,7 @@ impl BrowserApp {
                 let mut id_counts = std::collections::HashMap::new();
                 let mut hidden_nodes = std::collections::HashMap::new();
                 Document::walk_all(&doc.root, &mut |n| {
-                    if let Some(reason) = dbg_compare_hidden_box_reason(n.style.display, n.style.opacity) {
+                    if let Some(reason) = dbg_compare_hidden_box_reason(n.style.box_.display, n.style.effects.opacity) {
                         hidden_nodes.insert(n.node_id, reason);
                     }
                     if let Some(id) = n.attributes.get("id").filter(|id| !id.is_empty()) {
@@ -2088,7 +2157,7 @@ impl BrowserApp {
                     let mut selected = selector.is_none();
                     let mut path = Vec::new();
                     let mut anchor = String::new();
-                    let mut hidden_by = if node.style.visibility {
+                    let mut hidden_by = if node.style.text.visibility {
                         String::new()
                     } else {
                         "visibility:hidden".to_string()
@@ -2146,8 +2215,8 @@ impl BrowserApp {
                         .map(|rect| [rect.x, rect.y, rect.w, rect.h]);
                     elements.push(format!(r#"{{"path":{},"anchor":{},"text":{},"hidden_by":{},"attrs":{{{}}},"computed":{},"client_rect":{},"colors":{{"color":[{},{},{},{}],"background":[{},{},{},{}]}},"image":{{"src":{},"width":{},"height":{},"decoded":{}}}}}"#,
                         dbg_json_escape(&path.join(" > ")), dbg_json_escape(&anchor), dbg_json_escape(&text), dbg_json_escape(&hidden_by), attrs, dbg_computed_json(node), serde_json::to_string(&client_rect).unwrap(),
-                        s.color.r,s.color.g,s.color.b,s.color.a,
-                        s.background_color.r,s.background_color.g,s.background_color.b,s.background_color.a,
+                        s.text.color.r,s.text.color.g,s.text.color.b,s.text.color.a,
+                        s.background.background_color.r,s.background.background_color.g,s.background.background_color.b,s.background.background_color.a,
                         dbg_json_escape(&node.resolved_src),node.image_width,node.image_height,
                         node.image_data.is_some() || node.svg_document.is_some()));
                 });
@@ -2541,13 +2610,19 @@ impl BrowserApp {
                     Ok(c) => c,
                     Err(e) => return e,
                 };
+                let button = dbg_json_num(line, "button").unwrap_or(0.0) as u8;
+                if button == 0 && self.pick_inspector_element(x, y) {
+                    if let Some(panel) = self.inspector_panel.as_mut() { panel.take_pick_release(); }
+                    return format!(r#"{{"ok":true,"inspected":{}}}"#, self.inspect_node);
+                }
+                if button == 2 { self.chrome_menu = None; }
                 self.tabs[self.active]
                     .view
                     .handle_mouse_button_with_modifiers(
                         crate::dom::HtmlEventType::MouseDown,
                         x,
                         y,
-                        0,
+                        button,
                         dbg_json_bool(line, "ctrl").unwrap_or(false),
                         dbg_json_bool(line, "shift").unwrap_or(false),
                         dbg_json_bool(line, "alt").unwrap_or(false),
@@ -2559,12 +2634,13 @@ impl BrowserApp {
                         crate::dom::HtmlEventType::MouseUp,
                         x,
                         y,
-                        0,
+                        button,
                         dbg_json_bool(line, "ctrl").unwrap_or(false),
                         dbg_json_bool(line, "shift").unwrap_or(false),
                         dbg_json_bool(line, "alt").unwrap_or(false),
                         dbg_json_bool(line, "meta").unwrap_or(false),
                     );
+                if button == 2 { self.open_page_context_menu(); }
                 format!(r#"{{"ok":true,"x":{:.0},"y":{:.0}}}"#, x, y)
             }
             // ── Hover ────────────────────────────────────────────────────────
@@ -2791,8 +2867,11 @@ impl BrowserApp {
                             if dbg_matches_query(doc, node, &sel) {
                                 let lines: Vec<String> = node.layout.line_cache.iter().map(|line| {
                                     format!(
-                                        r#"{{"x":{},"y":{},"w":{},"h":{},"text_start":{},"text_length":{},"text_x_offset":{},"char_x":{},"visual":{}}}"#,
+                                        r#"{{"x":{},"y":{},"w":{},"h":{},"ascent":{},"descent":{},"strut":{},"text_start":{},"text_length":{},"text_x_offset":{},"char_x":{},"visual":{}}}"#,
                                         line.x, line.y, line.width, line.height,
+                                        line.ascent, line.descent,
+                                        line.strut.map_or(serde_json::Value::Null, |strut|
+                                            serde_json::json!({"ascent":strut.ascent,"height":strut.height})),
                                         line.text_start, line.text_length, line.text_x_offset,
                                         serde_json::to_string(&line.char_x).unwrap(),
                                         serde_json::Value::Array(line.visual_segments.iter().map(|seg| serde_json::json!({
@@ -2978,6 +3057,9 @@ impl BrowserApp {
                                     ));
                                 }
                             }
+                            // The selected copy of a phased selection repeats its text.
+                            PaintCmd::Text { selection: Some(selection), .. }
+                                if selection.phase == crate::renderer::display_list::SelectionPhase::Selected => {}
                             PaintCmd::Text {
                                 x: tx,
                                 y: ty,
@@ -2997,10 +3079,10 @@ impl BrowserApp {
                                     && *ty + *font_size >= y
                                 {
                                     out.push(format!(
-                                        r#"{{"kind":"text","x":{:.1},"y":{:.1},"font":{},"size":{:.1},"weight":{},"letter_spacing":{:.3},"word_spacing":{:.3},"underline":{},"overline":{},"strikethrough":{},"color":[{},{},{},{}],"text":{}}}"#,
+                                        r#"{{"kind":"text","x":{:.1},"y":{:.1},"font":{},"size":{:.1},"weight":{},"letter_spacing":{:.3},"word_spacing":{:.3},"underline":{},"overline":{},"strikethrough":{},"decoration":{},"color":[{},{},{},{}],"text":{}}}"#,
                                         tx,
                                         ty,
-                                        dbg_json_escape(font_family),
+                                        dbg_json_escape(crate::types::CjkLocale::split_family(font_family).1),
                                         font_size,
                                         font_weight,
                                         letter_spacing,
@@ -3008,6 +3090,7 @@ impl BrowserApp {
                                         decoration.underline,
                                         decoration.overline,
                                         decoration.strikethrough,
+                                        paint_dump_text_decoration(decoration),
                                         color.r, color.g, color.b, color.a,
                                         dbg_json_escape(&text.chars().take(120).collect::<String>())
                                     ));
@@ -3030,7 +3113,7 @@ impl BrowserApp {
                                         r#"{{"kind":"text-shadow","x":{:.1},"y":{:.1},"font":{},"size":{:.1},"text":{}}}"#,
                                         tx,
                                         ty,
-                                        dbg_json_escape(font_family),
+                                        dbg_json_escape(crate::types::CjkLocale::split_family(font_family).1),
                                         font_size,
                                         dbg_json_escape(&text.chars().take(120).collect::<String>())
                                     ));
@@ -3198,7 +3281,11 @@ impl BrowserApp {
                                     "fill_opacity":paint.fill_opacity,
                                     "stroke_layers":paint.strokes.as_ref().map(|s|s.len()),
                                     "stroke_opacity":paint.stroke_opacity,"paint_order":paint.order.to_css(),
-                                    "pending_fill":paint.pending_fill,"pending_stroke":paint.pending_stroke}).to_string());
+                                    "pending_fill":paint.pending_fill,"pending_stroke":paint.pending_stroke,
+                                    "text_visibility":paint.text_visibility.as_ref().map(|visibility|
+                                        visibility.ranges.iter().map(|item|serde_json::json!({
+                                            "start":item.range.start,"end":item.range.end,
+                                            "allow_partial_cluster":item.allow_partial_cluster})).collect::<Vec<_>>())}).to_string());
                             }
                             PaintCmd::PopGlyphPaint => { out.push(r#"{"kind":"pop-glyph-paint"}"#.to_string()); }
                             PaintCmd::PopOpacity => {
@@ -3540,7 +3627,7 @@ impl BrowserApp {
                             }
                         }
                         if count > 0 {
-                            self.relayout_active();
+                            self.tabs[self.active].view.inspector_mutation_complete();
                         }
                         format!(r#"{{"ok":true,"modified":{}}}"#, count)
                     }
@@ -3566,7 +3653,7 @@ impl BrowserApp {
                             }
                         }
                         if count > 0 {
-                            self.relayout_active();
+                            self.tabs[self.active].view.inspector_mutation_complete();
                         }
                         format!(r#"{{"ok":true,"modified":{}}}"#, count)
                     }
@@ -3943,7 +4030,7 @@ impl BrowserApp {
                             format!(r#"{{"tag":"{}","id":"{}","class":"{}","display":"{:?}","c":[{:.0},{:.0},{:.0},{:.0}]}}"#,
                                 c.tag, c.attributes.get("id").unwrap_or(&String::new()),
                                 c.attributes.get("class").unwrap_or(&String::new()),
-                                c.style.display, cc.x, cc.y, cc.w, cc.h)
+                                c.style.box_.display, cc.x, cc.y, cc.w, cc.h)
                         }).collect();
                     items.push(format!(
                         r#"{{"tag":"{}","id":"{}","class":"{}","content":[{:.0},{:.0},{:.0},{:.0}],"padding":[{:.0},{:.0},{:.0},{:.0}],"margin":[{:.0},{:.0},{:.0},{:.0}],"display":"{:?}","children":[{}],"image_w":{},"image_h":{}}}"#,
@@ -3951,7 +4038,7 @@ impl BrowserApp {
                         cr.x, cr.y, cr.w, cr.h,
                         pr.x, pr.y, pr.w, pr.h,
                         mr.x, mr.y, mr.w, mr.h,
-                        node.style.display,
+                        node.style.box_.display,
                         children.join(","),
                         node.image_width, node.image_height
                     ));
@@ -3991,8 +4078,8 @@ impl BrowserApp {
                         node.tag,
                         node.attributes.get("id").map(String::as_str).unwrap_or(""),
                         node.attributes.get("class").map(String::as_str).unwrap_or(""),
-                        node.style.display,
-                        node.style.position,
+                        node.style.box_.display,
+                        node.style.box_.position,
                         node.layout.content_rect.w,
                         min_content,
                         max_content,
@@ -4055,7 +4142,7 @@ impl BrowserApp {
                             // The raw url() from the cascade, and whether the
                             // bytes for it ever arrived — the two halves of a
                             // background image, separately observable.
-                            "background-image-url" => node.style.background_image_url.clone(),
+                            "background-image-url" => node.style.background.background_image_url.clone(),
                             "background-loaded" => format!("{}", node.has_background_image(None)),
                             "background-px" => {
                                 format!("{}x{}", node.bg_image_width, node.bg_image_height)
@@ -4613,10 +4700,10 @@ impl BrowserApp {
                         id,
                         cls,
                         nid,
-                        node.style.display,
-                        node.style.position,
-                        node.style.top,
-                        node.style.bottom,
+                        node.style.box_.display,
+                        node.style.box_.position,
+                        node.style.box_.top,
+                        node.style.box_.bottom,
                         l.resolved_margin_top,
                         l.resolved_margin_right,
                         l.resolved_margin_bottom,
@@ -4634,13 +4721,13 @@ impl BrowserApp {
                         l.content_rect.w,
                         l.content_rect.h,
                         node.style.font_size_px(16.0, 16.0),
-                        node.style.color.r,
-                        node.style.color.g,
-                        node.style.color.b,
-                        node.style.background_color.r,
-                        node.style.background_color.g,
-                        node.style.background_color.b,
-                        node.style.background_color.a,
+                        node.style.text.color.r,
+                        node.style.text.color.g,
+                        node.style.text.color.b,
+                        node.style.background.background_color.r,
+                        node.style.background.background_color.g,
+                        node.style.background.background_color.b,
+                        node.style.background.background_color.a,
                         node.image_width,
                         node.image_height,
                         node.image_data.as_ref().map(|d| d.len()).unwrap_or(0),
@@ -5877,14 +5964,14 @@ pub(super) fn fmt_px(v: f32) -> String {
 
 pub(super) fn animated_images_json(doc: &Document, viewport_h: f32) -> String {
     fn hidden_by_style(node: &crate::WebCore) -> bool {
-        matches!(node.style.display, Display::None)
-            || !node.style.visibility
-            || node.style.opacity <= 0.0
+        matches!(node.style.box_.display, Display::None)
+            || !node.style.text.visibility
+            || node.style.effects.opacity <= 0.0
     }
 
     fn interval(node: &crate::WebCore, scroll_y: f32) -> (f32, f32) {
         let r = node.layout.margin_rect;
-        if matches!(node.style.position, Position::Fixed) {
+        if matches!(node.style.box_.position, Position::Fixed) {
             (scroll_y + r.y, scroll_y + r.y + r.h)
         } else {
             (r.y, r.y + r.h)
@@ -5898,14 +5985,14 @@ pub(super) fn animated_images_json(doc: &Document, viewport_h: f32) -> String {
         clip_bottom: f32,
     ) -> (f32, f32) {
         if matches!(
-            node.style.overflow_y,
+            node.style.box_.overflow_y,
             Overflow::Hidden | Overflow::Clip | Overflow::Scroll | Overflow::Auto
         ) {
             let r = node.layout.content_rect;
             if r.h <= 0.0 {
                 return (1.0, 0.0);
             }
-            let (top, bottom) = if matches!(node.style.position, Position::Fixed) {
+            let (top, bottom) = if matches!(node.style.box_.position, Position::Fixed) {
                 (scroll_y + r.y, scroll_y + r.y + r.h)
             } else {
                 (r.y, r.y + r.h)
@@ -6023,7 +6110,7 @@ pub(super) fn image_states_json(doc: &Document, limit: usize) -> String {
             || has_element_image
             || has_background
             || has_mask
-            || !node.style.background_image_url.is_empty()
+            || !node.style.background.background_image_url.is_empty()
             || !node.style.rare().mask_image_url.is_empty();
         if is_image_like {
             let r = node.layout.border_rect;
@@ -6031,7 +6118,7 @@ pub(super) fn image_states_json(doc: &Document, limit: usize) -> String {
                 serde_json::json!({
                     "current_src":node.native_image_current_source(),
                     "complete":node.native_image_complete(),
-                    "current_state":node.native_image_requests.as_ref().map(|requests| requests.current.state.as_str()),
+                    "current_state":node.native_image_current_state().as_str(),
                     "pending":node.native_image_requests.as_ref().and_then(|requests| requests.pending.as_ref()).map(|pending|
                         serde_json::json!({"source":pending.metadata.url.as_ref(),
                             "state":pending.metadata.state.as_str(),"dimensions":pending.dimensions})),
@@ -6099,7 +6186,7 @@ pub(super) fn image_states_json(doc: &Document, limit: usize) -> String {
                 node.image_load_failed,
                 node.image_data_width,
                 node.image_data_height,
-                dbg_json_escape(&node.style.background_image_url),
+                dbg_json_escape(&node.style.background.background_image_url),
                 has_background,
                 node.bg_image_width,
                 node.bg_image_height,
@@ -6209,9 +6296,9 @@ pub(super) fn animations_json(doc: &Document, viewport_h: f32) -> String {
             })
             .unwrap_or_default();
         let visible = node.is_some_and(|n| {
-            !matches!(n.style.display, Display::None)
-                && n.style.visibility
-                && n.style.opacity > 0.0
+            !matches!(n.style.box_.display, Display::None)
+                && n.style.text.visibility
+                && n.style.effects.opacity > 0.0
                 && rect.w > 0.0
                 && rect.h > 0.0
                 && rect.x + rect.w >= doc.scroll_x
@@ -6242,10 +6329,19 @@ pub(super) fn animations_json(doc: &Document, viewport_h: f32) -> String {
             current.join(",")
         ));
     }
+    let mut transition_properties = std::collections::BTreeMap::<&str, (usize, Vec<String>)>::new();
+    for state in doc.transition_states.values().flatten() {
+        let entry = transition_properties.entry(state.property.as_str()).or_default();
+        entry.0 += 1;
+        let sample = format!("{} -> {}", state.from_value, state.to_value);
+        if entry.1.len() < 4 && !entry.1.contains(&sample) { entry.1.push(sample); }
+    }
     format!(
-        r#"{{"ok":true,"needs_frame":{},"active":{},"items":[{}]}}"#,
+        r#"{{"ok":true,"needs_frame":{},"active":{},"transitions":{},"transition_properties":{},"items":[{}]}}"#,
         doc.needs_animation_frame,
         doc.active_animations.len(),
+        doc.transition_states.len(),
+        serde_json::json!(transition_properties),
         items.join(",")
     )
 }
@@ -6825,10 +6921,14 @@ pub(super) fn dispatch_view_command(
                 return r#"{"ok":false,"error":"no retained display list"}"#.into();
             };
             let mut out = Vec::new();
-            for cmd in &list.commands {
+            for (index, cmd) in list.commands.iter().enumerate() {
                 if out.len() >= limit {
                     break;
                 }
+                // Sticky patch subtrees are recorded box-relative; query them
+                // in that frame and report their recorded coordinates.
+                let (ox, oy) = list.sticky_offset_at(index).unwrap_or((0.0, 0.0));
+                let (x, y, qx2, qy2) = (x - ox, y - oy, qx2 - ox, qy2 - oy);
                 match cmd {
                     PaintCmd::FillRect {
                         rect,
@@ -6901,6 +7001,9 @@ pub(super) fn dispatch_view_command(
                             ));
                         }
                     }
+                    // The selected copy of a phased selection repeats its text.
+                    PaintCmd::Text { selection: Some(selection), .. }
+                        if selection.phase == crate::renderer::display_list::SelectionPhase::Selected => {}
                     PaintCmd::Text {
                         x: tx,
                         y: ty,
@@ -6916,10 +7019,10 @@ pub(super) fn dispatch_view_command(
                     } => {
                         if *tx <= qx2 && *tx + 1200.0 >= x && *ty <= qy2 && *ty + *font_size >= y {
                             out.push(format!(
-                                r#"{{"kind":"text","x":{:.1},"y":{:.1},"font":{},"size":{:.1},"weight":{},"letter_spacing":{:.3},"word_spacing":{:.3},"underline":{},"overline":{},"strikethrough":{},"color":[{},{},{},{}],"text":{}}}"#,
+                                r#"{{"kind":"text","x":{:.1},"y":{:.1},"font":{},"size":{:.1},"weight":{},"letter_spacing":{:.3},"word_spacing":{:.3},"underline":{},"overline":{},"strikethrough":{},"decoration":{},"color":[{},{},{},{}],"text":{}}}"#,
                                 tx,
                                 ty,
-                                dbg_json_escape(font_family),
+                                dbg_json_escape(crate::types::CjkLocale::split_family(font_family).1),
                                 font_size,
                                 font_weight,
                                 letter_spacing,
@@ -6927,6 +7030,7 @@ pub(super) fn dispatch_view_command(
                                 decoration.underline,
                                 decoration.overline,
                                 decoration.strikethrough,
+                                paint_dump_text_decoration(decoration),
                                 color.r, color.g, color.b, color.a,
                                 dbg_json_escape(&text.chars().take(120).collect::<String>())
                             ));
@@ -6945,7 +7049,7 @@ pub(super) fn dispatch_view_command(
                                 r#"{{"kind":"text-shadow","x":{:.1},"y":{:.1},"font":{},"size":{:.1},"text":{}}}"#,
                                 tx,
                                 ty,
-                                dbg_json_escape(font_family),
+                                dbg_json_escape(crate::types::CjkLocale::split_family(font_family).1),
                                 font_size,
                                 dbg_json_escape(&text.chars().take(120).collect::<String>())
                             ));
@@ -7098,7 +7202,11 @@ pub(super) fn dispatch_view_command(
                             "fill_opacity":paint.fill_opacity,
                             "stroke_layers":paint.strokes.as_ref().map(|s|s.len()),
                             "stroke_opacity":paint.stroke_opacity,"paint_order":paint.order.to_css(),
-                            "pending_fill":paint.pending_fill,"pending_stroke":paint.pending_stroke}).to_string());
+                            "pending_fill":paint.pending_fill,"pending_stroke":paint.pending_stroke,
+                            "text_visibility":paint.text_visibility.as_ref().map(|visibility|
+                                visibility.ranges.iter().map(|item|serde_json::json!({
+                                    "start":item.range.start,"end":item.range.end,
+                                    "allow_partial_cluster":item.allow_partial_cluster})).collect::<Vec<_>>())}).to_string());
                     }
                     PaintCmd::PopGlyphPaint => { out.push(r#"{"kind":"pop-glyph-paint"}"#.to_string()); }
                     PaintCmd::PopOpacity => {
@@ -7178,7 +7286,7 @@ pub(super) fn dispatch_view_command(
                 } else {
                     buf.push_str(&format!(
                         "{indent}{}{}{} [{:?}] {:.0}x{:.0}\n",
-                        n.tag, id, cls, n.style.display, c.w, c.h
+                        n.tag, id, cls, n.style.box_.display, c.w, c.h
                     ));
                 }
                 for ch in &n.children {
@@ -7262,10 +7370,10 @@ pub(super) fn dispatch_view_command(
                     n.attributes.get("id").unwrap_or(&String::new()),
                     n.attributes.get("class").unwrap_or(&String::new()),
                     nid,
-                    n.style.display,
-                    n.style.position,
-                    n.style.top,
-                    n.style.bottom,
+                    n.style.box_.display,
+                    n.style.box_.position,
+                    n.style.box_.top,
+                    n.style.box_.bottom,
                     l.resolved_margin_top,
                     l.resolved_margin_right,
                     l.resolved_margin_bottom,
@@ -7283,13 +7391,13 @@ pub(super) fn dispatch_view_command(
                     l.content_rect.w,
                     l.content_rect.h,
                     n.style.font_size_px(16.0, 16.0),
-                    n.style.color.r,
-                    n.style.color.g,
-                    n.style.color.b,
-                    n.style.background_color.r,
-                    n.style.background_color.g,
-                    n.style.background_color.b,
-                    n.style.background_color.a,
+                    n.style.text.color.r,
+                    n.style.text.color.g,
+                    n.style.text.color.b,
+                    n.style.background.background_color.r,
+                    n.style.background.background_color.g,
+                    n.style.background.background_color.b,
+                    n.style.background.background_color.a,
                     n.image_width,
                     n.image_height,
                     n.image_data.as_ref().map(|d| d.len()).unwrap_or(0),
@@ -7803,13 +7911,13 @@ pub(super) fn dispatch_view_command(
                     .style
                     .before_style
                     .as_ref()
-                    .map(|s| format!("{:?}", s.display))
+                    .map(|s| format!("{:?}", s.box_.display))
                     .unwrap_or_default();
                 let after_display = node
                     .style
                     .after_style
                     .as_ref()
-                    .map(|s| format!("{:?}", s.display))
+                    .map(|s| format!("{:?}", s.box_.display))
                     .unwrap_or_default();
                 let children: Vec<String> = node.children.iter()
                     .filter(|c| c.tag != "#text" || !c.text.trim().is_empty())
@@ -7818,7 +7926,7 @@ pub(super) fn dispatch_view_command(
                         format!(r#"{{"tag":"{}","id":"{}","class":"{}","display":"{:?}","float":"{:?}","c":[{:.0},{:.0},{:.0},{:.0}]}}"#,
                             c.tag, c.attributes.get("id").unwrap_or(&String::new()),
                             c.attributes.get("class").unwrap_or(&String::new()),
-                            c.style.display, c.style.float, cc.x, cc.y, cc.w, cc.h)
+                            c.style.box_.display, c.style.box_.float, cc.x, cc.y, cc.w, cc.h)
                     }).collect();
                 items.push(format!(
                     r#"{{"tag":"{}","id":"{}","class":"{}","content":[{:.0},{:.0},{:.0},{:.0}],"padding":[{:.0},{:.0},{:.0},{:.0}],"margin":[{:.0},{:.0},{:.0},{:.0}],"display":"{:?}","float":"{:?}","before_content":{},"before_display":{},"after_content":{},"after_display":{},"children":[{}]}}"#,
@@ -7826,7 +7934,7 @@ pub(super) fn dispatch_view_command(
                     cr.x, cr.y, cr.w, cr.h,
                     pr.x, pr.y, pr.w, pr.h,
                     mr.x, mr.y, mr.w, mr.h,
-                    node.style.display, node.style.float,
+                    node.style.box_.display, node.style.box_.float,
                     dbg_json_escape(&node.style.before_content),
                     dbg_json_escape(&before_display),
                     dbg_json_escape(&node.style.after_content),
@@ -8237,7 +8345,7 @@ pub(super) fn dispatch_view_command(
                         seg.logical_start, seg.length, seg.level, seg.x, seg.width
                     )).collect();
                     format!(
-                        r#"{{"x":{:.2},"y":{:.2},"h":{:.2},"asc":{:.2},"desc":{:.2},"w":{:.2},"text_x":{:.2},"len":{},"visual":[{}]}}"#,
+                        r#"{{"x":{:.2},"y":{:.2},"h":{:.2},"asc":{:.2},"desc":{:.2},"w":{:.2},"text_x":{:.2},"len":{},"strut":{},"visual":[{}]}}"#,
                         l.x,
                         l.y,
                         l.height,
@@ -8246,6 +8354,8 @@ pub(super) fn dispatch_view_command(
                         l.width,
                         l.text_x_offset,
                         l.text_length,
+                        l.strut.map_or(serde_json::Value::Null, |strut|
+                            serde_json::json!({"ascent":strut.ascent,"height":strut.height})),
                         visual.join(",")
                     )
                 }).collect();
@@ -8254,7 +8364,7 @@ pub(super) fn dispatch_view_command(
                     node.tag,
                     node.attributes.get("id").unwrap_or(&String::new()),
                     node.style.font_size_px(16.0, 16.0),
-                    node.style.line_height,
+                    node.style.font.line_height,
                     node.layout.content_rect.h,
                     lines.join(",")));
             }

@@ -46,6 +46,19 @@ fn chrome_certificate_profile_phase(rejected: [bool; 11]) -> crate::profile::Pha
         .unwrap_or(BrowserChromeCertificateAdmitted)
 }
 
+/// Composite the chrome strip over the window's top rows. An opaque strip
+/// replaces those rows exactly, so it is copied instead of blended.
+fn composite_chrome_rows(target: &mut Pixmap, chrome: &Pixmap) {
+    let bytes = chrome.data().len();
+    if chrome.width() == target.width() && chrome.height() <= target.height()
+        && chrome.data().chunks_exact(4).all(|pixel| pixel[3] == 255)
+    {
+        target.data_mut()[..bytes].copy_from_slice(chrome.data());
+    } else {
+        target.draw_pixmap(0, 0, chrome.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+    }
+}
+
 fn paint_page_or_reuse_rgba<C: Copy + PartialEq>(
     previous: Option<(C, u32)>, current: Option<C>, chrome_rows: u32,
     paint: impl FnOnce() -> Option<C>,
@@ -77,6 +90,28 @@ fn paint_page_with_persistent_rgba(
             PERSISTENT_RGBA_PAGE_PAINT_CALLS.with(|calls| calls.set(calls.get() + 1));
             view.paint_into_with_presentation_key(pixmap, 0, chrome_rows as i32, scale)
         })
+}
+
+#[cfg(test)]
+mod chrome_composite_tests {
+    use super::*;
+
+    #[test]
+    fn chrome_rows_copy_matches_blend_for_opaque_and_blends_translucent() {
+        for alpha in [255u8, 128] {
+            let mut chrome = Pixmap::new(5, 2).unwrap();
+            for (index, pixel) in chrome.data_mut().chunks_exact_mut(4).enumerate() {
+                let value = (index * 23) as u8;
+                pixel.copy_from_slice(&[value.min(alpha), (value / 2).min(alpha), 7.min(alpha), alpha]);
+            }
+            let mut base = Pixmap::new(5, 4).unwrap();
+            base.fill(tiny_skia::Color::from_rgba8(10, 200, 30, 255));
+            let mut expected = base.clone();
+            expected.draw_pixmap(0, 0, chrome.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            composite_chrome_rows(&mut base, &chrome);
+            assert_eq!(base.data(), expected.data(), "alpha={alpha}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -672,6 +707,7 @@ impl BrowserRuntime {
     }
 
     pub(super) fn run(mut self) -> Result<(), winit::error::EventLoopError> {
+        crate::prewarm_http_clients();
         if self.debug.chrome_port > 0 {
             self.app.chrome_port = self.debug.chrome_port;
             if let Some(path) = find_chrome() {
@@ -725,7 +761,8 @@ impl BrowserRuntime {
             None
         };
         let debug_commands = self.app.debug_cmd_rx.take();
-        let mut session = BrowserSession { windows: vec![self.app], next_id: 1, debug_commands };
+        let mut session = BrowserSession { windows: vec![self.app], next_id: 1, debug_commands,
+            idle_events_pending: true };
         let result = self.event_loop.run_app(&mut session);
         crate::embedded_window::set_active_window(None);
         for app in &mut session.windows { app.close_contexts(); }
@@ -738,6 +775,7 @@ struct BrowserSession {
     windows: Vec<BrowserApp>,
     next_id: u64,
     debug_commands: Option<mpsc::Receiver<QueuedDebugCommand>>,
+    idle_events_pending: bool,
 }
 
 impl BrowserSession {
@@ -830,17 +868,20 @@ impl BrowserSession {
 
 impl ApplicationHandler<()> for BrowserSession {
     fn new_events(&mut self, el: &winit::event_loop::ActiveEventLoop, cause: winit::event::StartCause) {
+        self.idle_events_pending |= !matches!(cause, winit::event::StartCause::WaitCancelled { .. });
         if let Some(app) = self.windows.first_mut() {
             app.new_events(el, cause);
         }
     }
     fn resumed(&mut self, el: &winit::event_loop::ActiveEventLoop) {
+        self.idle_events_pending = true;
         for app in &mut self.windows {
             if app.window.is_none() { app.resumed(el); }
         }
         self.settle(el);
     }
     fn window_event(&mut self, el: &winit::event_loop::ActiveEventLoop, id: winit::window::WindowId, event: WindowEvent) {
+        self.idle_events_pending = true;
         if let Some(app) = self.windows.iter_mut().find(|app| app.window.as_ref().is_some_and(|window| window.id() == id)) {
             crate::embedded_window::set_active_window(app.window.clone());
             app.window_event(el, id, event);
@@ -848,22 +889,27 @@ impl ApplicationHandler<()> for BrowserSession {
         self.settle(el);
     }
     fn user_event(&mut self, el: &winit::event_loop::ActiveEventLoop, _: ()) {
+        self.idle_events_pending = true;
         self.drain_debug_commands();
         for app in &mut self.windows { app.user_event(el, ()); }
         self.settle(el);
     }
     fn about_to_wait(&mut self, el: &winit::event_loop::ActiveEventLoop) {
+        // Native run-loop notifications need not contain a Rust input event.
+        // Preserve the selected timer instead of polling every document again.
+        // Legacy guests may poll their own queues without advertising wakeups.
+        // Preserve that contract until a guest explicitly provides one.
+        if self.windows.iter().all(|app| app.guest.is_none())
+            && !crate::scheduling::idle_turn_due(self.idle_events_pending,
+            el.control_flow(), std::time::Instant::now()) { return; }
+        self.idle_events_pending = false;
         self.drain_debug_commands();
         let mut flow = ControlFlow::Wait;
         for app in &mut self.windows {
-            el.set_control_flow(ControlFlow::Wait);
-            app.about_to_wait(el);
-            flow = match (flow, el.control_flow()) {
-                (ControlFlow::Poll, _) | (_, ControlFlow::Poll) => ControlFlow::Poll,
-                (ControlFlow::WaitUntil(a), ControlFlow::WaitUntil(b)) => ControlFlow::WaitUntil(a.min(b)),
-                (ControlFlow::WaitUntil(a), _) => ControlFlow::WaitUntil(a),
-                (_, next) => next,
-            };
+            let mut window_flow = ControlFlow::Wait;
+            app.collect_idle_flow(&mut window_flow);
+            app.poll_tooltip(&mut window_flow);
+            flow = crate::scheduling::merge_idle_control_flow(flow, window_flow);
         }
         el.set_control_flow(flow);
         self.settle(el);
@@ -948,6 +994,7 @@ impl Tab {
 
     fn with_view(mut view: crate::BrowserView) -> Self {
         view.set_background_geometry_preparation(true);
+        view.set_viewport_first_layout(true);
         view.set_media_presentation_gating(true);
         Self {
             context_id: None,
@@ -1512,6 +1559,9 @@ struct BrowserApp {
     address_selection_anchor: Option<usize>,
     address_last_click: Option<(std::time::Instant, (f32, f32))>,
     link_preview: Option<super::link_preview::LinkPreview>,
+    /// The shown hover tooltip, and the text waiting out its delay.
+    tooltip: Option<super::tooltip::Tooltip>,
+    tooltip_pending: Option<(String, std::time::Instant)>,
 
     mouse_pos: (f32, f32),
     mouse_physical: (f32, f32),
@@ -1520,14 +1570,19 @@ struct BrowserApp {
     initial_width: f32,
     initial_height: f32,
 
+    /// Platform cursors made from CSS `cursor` images, most recent last,
+    /// keyed by pixel buffer, size and hotspot (at most `CUSTOM_CURSOR_CACHE`).
+    custom_cursors: std::collections::VecDeque<((usize, u32, u32, (u32, u32), u32), winit::window::CustomCursor)>,
+
     // Inspector state
     inspect_mode: bool,
     inspect_node: u32,
     inspect_panel_pct: f32,  // panel WIDTH as fraction of window (0.3 = 30%)
     inspect_dragging: bool,  // true while dragging the vertical splitter
     inspect_tab: u8,         // 0=Styles, 1=Computed, 2=Box Model
+    inspect_close_pressed: bool,
     inspect_dom_split: f32,  // fraction of panel height for DOM tree (top), rest for tabs (bottom)
-    inspect_dom_scroll: f32, // current scroll offset of the DOM tree
+    inspector_panel: Option<InspectorPanel>,
 
     proxy: EventLoopProxy<()>,
     initial_url: Option<String>,
@@ -1651,19 +1706,23 @@ impl BrowserApp {
             address_selection_anchor: None,
             address_last_click: None,
             link_preview: None,
+            tooltip: None,
+            tooltip_pending: None,
             mouse_pos: (0.0, 0.0),
             mouse_physical: (0.0, 0.0),
             width: 1280.0,
             height: 800.0,
             initial_width: 1280.0,
             initial_height: 800.0,
+            custom_cursors: std::collections::VecDeque::new(),
             inspect_mode: false,
             inspect_node: 0,
             inspect_panel_pct: 0.0,
             inspect_dragging: false,
             inspect_tab: 0,
+            inspect_close_pressed: false,
             inspect_dom_split: 0.5,
-            inspect_dom_scroll: 0.0,
+            inspector_panel: None,
             proxy,
             initial_url: None,
             new_tab_url: options.url_overrides.new_tab_url().to_string(),
@@ -1791,8 +1850,13 @@ impl BrowserApp {
     }
 
     fn start_view_navigation(&mut self, index: usize, url: String, entry_id: u64, restore: bool) {
+        if index == self.active {
+            self.inspect_node = 0;
+            if let Some(panel) = self.inspector_panel.as_mut() { panel.document_changed(); }
+        }
         self.last_history_record = None;
         self.link_preview = None;
+        self.clear_tooltip();
         self.address_suggestions = None;
         self.tabs[index].page_icon.reset();
         self.tabs[index].icon_needs_refresh = true;
@@ -1982,7 +2046,11 @@ impl BrowserApp {
             return;
         }
         self.active = i;
+        self.inspect_node = 0;
+        if let Some(panel) = self.inspector_panel.as_mut() { panel.document_changed(); }
+        self.tabs[i].view.set_inspect_mode_deferred(self.inspect_mode);
         self.link_preview = None;
+        self.clear_tooltip();
         self.address_suggestions = None;
         self.refresh_visible_downloads();
         self.url_text = self.tabs[i].url.clone();
@@ -2000,6 +2068,7 @@ impl BrowserApp {
             self.navigate(self.new_tab_url.clone());
             return;
         }
+        let active_closed = i == self.active;
         self.tabs.remove(i);
         if i < self.active {
             self.active -= 1;
@@ -2008,6 +2077,11 @@ impl BrowserApp {
         }
         self.url_text = self.tabs[self.active].url.clone();
         self.url_focused = false;
+        if active_closed {
+            self.inspect_node = 0;
+            if let Some(panel) = self.inspector_panel.as_mut() { panel.document_changed(); }
+            self.tabs[self.active].view.set_inspect_mode_deferred(self.inspect_mode);
+        }
         self.refresh_visible_downloads();
         self.tabs[self.active].view.invalidate_display();
         self.rebuild_chrome();
@@ -2328,7 +2402,7 @@ body{{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
             self.chrome_renderer = Some(Renderer::new_streaming_fonts());
         }
         let page_viewport = self.page_viewport();
-        let page_unobscured = !self.inspect_mode && self.link_preview.is_none()
+        let page_unobscured = !self.inspect_mode && self.link_preview.is_none() && self.tooltip.is_none()
             && self.chrome_menu.is_none()
             && (!self.url_focused || self.address_suggestions.is_none())
             && self.native_video_opacity.is_none();
@@ -2337,6 +2411,7 @@ body{{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
         };
 
         let chrome_renderer = &mut self.chrome_renderer;
+        let inspector_panel = &mut self.inspector_panel;
         let chrome_doc = self.chrome_doc.as_mut();
 
         let t_draw = std::env::var_os("WEBCORE_TRACE_RENDER")
@@ -2372,7 +2447,6 @@ body{{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
             // Page content in sub-pixmap, blitted below chrome
             let inspect_on = self.inspect_mode;
             let inspect_tab = self.inspect_tab;
-            let inspect_dom_scroll = &mut self.inspect_dom_scroll;
             let inspect_nid = self.inspect_node;
             let inspect_dom_split = self.inspect_dom_split;
             let page_w = if inspect_on {
@@ -2393,71 +2467,12 @@ body{{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
             input_presentation = self.tabs[self.active].view.visible_input_presentation_token();
             retained_scroll_layer = self.tabs[self.active].view.take_retained_scroll_layer(self.chrome_height);
 
-            if inspect_on {
-                // Inspector panel (right side): DOM tree on top, tabs on bottom
-                if let Some(doc) = self.tabs[self.active].view.document().as_deref() {
-                    let panel_x = page_w;
-                    let panel_w = w_px.saturating_sub(page_w).max(1);
-                    let panel_w_logical = panel_w as f32 / scale;
-                    // Split: DOM tree top, tabs bottom
-                    let dom_h = ((content_px as f32) * inspect_dom_split) as u32;
-                    let tabs_h = content_px.saturating_sub(dom_h);
-
-                    // DOM tree
-                    let (dom_tree_body, selected_line) = build_dom_tree_html(&doc.root, inspect_nid);
-                    let dom_html = format!(
-                        "<html><head><style>\
-                         body{{background:#1e1e1e;margin:0;padding:4px;font:11px monospace}}\
-                         </style></head><body>{dom_tree_body}</body></html>"
-                    );
-                    let mut dom_doc = crate::parse_html(&dom_html);
-                    { let eng = chrome_renderer.as_mut().expect("chrome renderer").layout_engine(); eng.layout(&mut dom_doc, panel_w_logical); }
-                    // Scroll DOM tree to selected element
-                    if let Some(line) = selected_line {
-                        let target_y = line as f32 * 16.0;
-                        let visible_h = dom_h as f32 / scale;
-                        *inspect_dom_scroll = (target_y - visible_h * 0.3).max(0.0);
-                    }
-                    dom_doc.scroll_y = *inspect_dom_scroll;
-                    if let Some(mut pm) = Pixmap::new(panel_w, dom_h.max(1)) {
-                        pm.fill(tiny_skia::Color::from_rgba8(30, 30, 30, 255));
-                        chrome_renderer.as_mut().expect("chrome renderer").render(&mut dom_doc, &mut pm, scale);
-                        pixmap.draw_pixmap(panel_x as i32, chrome_px as i32, pm.as_ref(),
-                            &PixmapPaint::default(), Transform::identity(), None);
-                    }
-
-                    // Tabs
-                    let tabs_html = if inspect_nid != 0 {
-                        if let Some(node) = doc.get_box_by_id(inspect_nid) {
-                            build_inspect_panel_html(node, inspect_tab, Some(&doc.root))
-                        } else {
-                            "<html><body style='background:#1e1e1e;color:#666;padding:10px;font:11px monospace'>Right-click to inspect</body></html>".into()
-                        }
-                    } else {
-                        "<html><body style='background:#1e1e1e;color:#666;padding:10px;font:11px monospace'>Right-click to inspect</body></html>".into()
-                    };
-                    let mut tabs_doc = crate::parse_html(&tabs_html);
-                    { let eng = chrome_renderer.as_mut().expect("chrome renderer").layout_engine(); eng.layout(&mut tabs_doc, panel_w_logical); }
-                    if let Some(mut pm) = Pixmap::new(panel_w, tabs_h.max(1)) {
-                        pm.fill(tiny_skia::Color::from_rgba8(30, 30, 30, 255));
-                        chrome_renderer.as_mut().expect("chrome renderer").render(&mut tabs_doc, &mut pm, scale);
-                        pixmap.draw_pixmap(panel_x as i32, (chrome_px + dom_h) as i32, pm.as_ref(),
-                            &PixmapPaint::default(), Transform::identity(), None);
-                    }
-
-                    // Vertical divider between page and panel
-                    if let Some(r) = tiny_skia::Rect::from_xywh(panel_x as f32 - 1.0, chrome_px as f32, 2.0, content_px as f32) {
-                        let mut p = tiny_skia::Paint::default();
-                        p.set_color(tiny_skia::Color::from_rgba8(60, 60, 65, 255));
-                        pixmap.fill_rect(r, &p, Transform::identity(), None);
-                    }
-                    // Horizontal divider between DOM and tabs
-                    if let Some(r) = tiny_skia::Rect::from_xywh(panel_x as f32, (chrome_px + dom_h) as f32 - 1.0, panel_w as f32, 1.0) {
-                        let mut p = tiny_skia::Paint::default();
-                        p.set_color(tiny_skia::Color::from_rgba8(50, 50, 55, 255));
-                        pixmap.fill_rect(r, &p, Transform::identity(), None);
-                    }
-                }
+            if inspect_on && let Some(doc) = self.tabs[self.active].view.document().as_deref() {
+                let highlight = inspector_panel.as_ref().map_or(inspect_nid, |panel| panel.highlight_node(inspect_nid));
+                paint_inspector_highlight(doc, highlight, pixmap, self.chrome_height, scale);
+                inspector_panel.get_or_insert_with(InspectorPanel::new).paint(doc, pixmap,
+                    page_w, chrome_px, w_px.saturating_sub(page_w).max(1), content_px,
+                    inspect_dom_split, scale, inspect_nid, inspect_tab);
             }
 
             // Chrome rendered on top
@@ -2478,12 +2493,12 @@ body{{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
                         self.chrome_pixmap_dirty = false;
                         self.chrome_paint_epoch = self.chrome_paint_epoch.wrapping_add(1);
                     }
-                    pixmap.draw_pixmap(0, 0, pm.as_ref(),
-                        &PixmapPaint::default(), Transform::identity(), None);
+                    composite_chrome_rows(pixmap, pm);
                 }
             }
 
             if let Some(preview) = self.link_preview.as_mut() { preview.paint(pixmap, scale); }
+            if let Some(tooltip) = self.tooltip.as_mut() { tooltip.paint(pixmap, scale); }
             if let Some(menu) = self.chrome_menu.as_mut() {
                 menu.paint(pixmap, scale, self.width, self.chrome_height);
             }
@@ -2598,87 +2613,9 @@ body{{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
 
 // ─── winit application handler ────────────────────────────────────────────────
 
-impl ApplicationHandler<()> for BrowserApp {
-    fn new_events(&mut self, _: &winit::event_loop::ActiveEventLoop, cause: winit::event::StartCause) {
-        if !crate::profile::is_enabled() { return; }
-        let phase = match cause {
-            winit::event::StartCause::ResumeTimeReached { .. } => crate::profile::Phase::EventLoopTimerWake,
-            winit::event::StartCause::WaitCancelled { .. } => crate::profile::Phase::EventLoopCancelledWait,
-            winit::event::StartCause::Poll => crate::profile::Phase::EventLoopPollWake,
-            winit::event::StartCause::Init => return,
-        };
-        crate::profile::record_count(phase, 1);
-    }
-    fn resumed(&mut self, el: &winit::event_loop::ActiveEventLoop) {
-        let attributes = Window::default_attributes()
-            .with_title(&self.window_title)
-            .with_inner_size(winit::dpi::LogicalSize::new(
-                        self.initial_width.max(1.0),
-                        self.initial_height.max(1.0),
-                    ));
-        #[cfg(target_os = "macos")]
-        let attributes = {
-            use winit::platform::macos::WindowAttributesExtMacOS;
-            attributes.with_title_hidden(self.chrome_settings.tabs)
-                .with_titlebar_transparent(self.chrome_settings.tabs)
-                .with_fullsize_content_view(self.chrome_settings.tabs)
-        };
-        #[cfg(not(target_os = "macos"))]
-        let attributes = attributes.with_decorations(!self.chrome_settings.tabs);
-        let win = Arc::new(el.create_window(attributes).unwrap());
-        let platform = Platform::new_windowed(win.clone());
-        crate::embedded_window::set_active_window(Some(win.clone()));
-        self.width = platform.logical_width();
-        self.height = platform.logical_height();
-        self.window = Some(win);
-        crate::css::set_color_scheme_preference(if self.chrome_appearance.is_dark(self.system_dark()) {
-            crate::css::ColorSchemePreference::Dark
-        } else { crate::css::ColorSchemePreference::Light });
-        let (thumb, track) = self.chrome_appearance.scrollbar_colors(self.system_dark());
-        crate::types::scrollbar_hit::set_default_scrollbar_colors(thumb, track);
-        self.applied_window_icon = None;
-        self.sync_window_icon();
-        self.platform = Some(platform);
-        if self.pending_startup.is_some() {
-            self.finish_pending_startup();
-        } else {
-            if self.tabs[self.active].history.is_empty() {
-                let start_url = self.initial_url.take().unwrap_or_else(|| self.new_tab_url.clone());
-                self.navigate(start_url);
-            } else {
-                let page_width = self.page_width();
-                let content_height = self.content_h();
-                self.tabs[self.active].view.resize(page_width, content_height);
-                self.rebuild_chrome();
-            }
-            if let Some(guest) = self.guest.as_mut() { guest.context_ready(); }
-            if self.guest.is_some() { self.tabs[self.active].view.relayout(); }
-        }
-        if self.close_requested { return; }
-        if let Some(window) = &self.window {
-            window.request_redraw();
-        }
-    }
-
-    fn user_event(&mut self, _el: &winit::event_loop::ActiveEventLoop, _: ()) {
-        crate::profile::record_count(crate::profile::Phase::EventLoopUserEvent, 1);
-        self.drain_commands();
-        self.refresh_downloads();
-        if self.close_requested {
-            return;
-        }
-        self.finish_pending_startup();
-        if self.close_requested { return; }
-        let debug_redraw = self.drain_debug_commands();
-        if debug_redraw {
-            self.trace_input_timeline("redraw_request", "debug_queue", None, Some(true), None);
-            if let Some(w) = &self.window {
-                w.request_redraw();
-            }
-        }
-    }
-
-    fn about_to_wait(&mut self, el: &winit::event_loop::ActiveEventLoop) {
+impl BrowserApp {
+    fn collect_idle_flow(&mut self, flow: &mut ControlFlow) {
+        *flow = ControlFlow::Wait;
         let _idle_profile = crate::profile::span(crate::profile::Phase::BrowserIdle);
         self.apply_settings_changes();
         let revision = self.visited_history.revision();
@@ -2697,9 +2634,9 @@ impl ApplicationHandler<()> for BrowserApp {
             crate::profile::record_count(crate::profile::Phase::IdlePendingStartup, 1);
             if let Some(deadline) = self.pending_startup.as_ref().and_then(|pending| pending.font_retry) {
                 crate::profile::record_count(crate::profile::Phase::IdlePendingStartupFontRetry, 1);
-                el.set_control_flow(ControlFlow::WaitUntil(deadline));
+                *flow = ControlFlow::WaitUntil(deadline);
             } else {
-                el.set_control_flow(ControlFlow::Wait);
+                *flow = ControlFlow::Wait;
             }
             return;
         }
@@ -2716,7 +2653,7 @@ impl ApplicationHandler<()> for BrowserApp {
                     crate::profile::record_count(crate::profile::Phase::IdleNativePresentationWait, 1);
                     // Publishing the pending frame already queued its redraw.
                     // Re-requesting here can wake the loop while presentation waits.
-                    el.set_control_flow(ControlFlow::WaitUntil(deadline));
+                    *flow = ControlFlow::WaitUntil(deadline);
                     return;
                 }
             }
@@ -2751,7 +2688,7 @@ impl ApplicationHandler<()> for BrowserApp {
         if guest_changed {
             self.tabs[self.active].view.relayout();
         }
-        let needs_redraw = self.tabs[self.active].view.drive_idle(el) || guest_changed;
+        let needs_redraw = self.tabs[self.active].view.collect_idle_flow(flow) || guest_changed;
         self.update_page_glow();
         let mut icon_removed = false;
         if needs_redraw || self.tabs[self.active].loading || self.tabs[self.active].icon_needs_refresh {
@@ -2773,10 +2710,10 @@ impl ApplicationHandler<()> for BrowserApp {
             self.rebuild_chrome();
         }
         if let Some(deadline) = self.system_font_preparation.as_ref().and_then(|pending| pending.font_retry) {
-            match el.control_flow() {
+            match *flow {
                 ControlFlow::Poll => {}
                 ControlFlow::WaitUntil(current) if current <= deadline => {}
-                _ => el.set_control_flow(ControlFlow::WaitUntil(deadline)),
+                _ => *flow = ControlFlow::WaitUntil(deadline),
             }
         }
         if needs_redraw {
@@ -2790,10 +2727,10 @@ impl ApplicationHandler<()> for BrowserApp {
         }
         if let Some(delay) = self.guest.as_ref().and_then(|guest| guest.next_wakeup()) {
             let deadline = std::time::Instant::now() + delay;
-            match el.control_flow() {
+            match *flow {
                 ControlFlow::Poll => {}
                 ControlFlow::WaitUntil(current) if current <= deadline => {}
-                _ => el.set_control_flow(ControlFlow::WaitUntil(deadline)),
+                _ => *flow = ControlFlow::WaitUntil(deadline),
             }
         }
         let selection_profile = crate::profile::span(crate::profile::Phase::BrowserVideoSelection);
@@ -2955,18 +2892,11 @@ impl ApplicationHandler<()> for BrowserApp {
         }
         let mut auxiliary = Vec::new();
         if let (Some(renderer), Some(document)) = (&mut self.chrome_renderer, &mut self.chrome_doc) {
-            let page_flow = el.control_flow();
-            let chrome_changed = renderer.drive_document_idle(el, Some(document), self.width, self.chrome_height);
+            let page_flow = *flow;
+            let chrome_changed = renderer.collect_document_idle_flow(flow, Some(document), self.width, self.chrome_height);
             // Chrome and the page share one scheduler. Neither may postpone
             // the other's animation, caret, or resource deadline.
-            match (page_flow, el.control_flow()) {
-                (ControlFlow::Poll, _) => el.set_control_flow(ControlFlow::Poll),
-                (ControlFlow::WaitUntil(page), ControlFlow::WaitUntil(chrome)) => {
-                    el.set_control_flow(ControlFlow::WaitUntil(page.min(chrome)));
-                }
-                (ControlFlow::WaitUntil(page), ControlFlow::Wait) => el.set_control_flow(ControlFlow::WaitUntil(page)),
-                _ => {}
-            }
+            *flow = crate::scheduling::merge_idle_control_flow(page_flow, *flow);
             if chrome_changed {
                 self.chrome_pixmap_dirty = true;
                 // Idle animation samples can produce identical raster pixels.
@@ -3011,6 +2941,93 @@ impl ApplicationHandler<()> for BrowserApp {
             self.navigate(url);
             self.tabs[self.active].view.set_options(defaults);
         }
+    }
+}
+
+impl ApplicationHandler<()> for BrowserApp {
+    fn new_events(&mut self, _: &winit::event_loop::ActiveEventLoop, cause: winit::event::StartCause) {
+        if !crate::profile::is_enabled() { return; }
+        let phase = match cause {
+            winit::event::StartCause::ResumeTimeReached { .. } => crate::profile::Phase::EventLoopTimerWake,
+            winit::event::StartCause::WaitCancelled { .. } => crate::profile::Phase::EventLoopCancelledWait,
+            winit::event::StartCause::Poll => crate::profile::Phase::EventLoopPollWake,
+            winit::event::StartCause::Init => return,
+        };
+        crate::profile::record_count(phase, 1);
+    }
+    fn resumed(&mut self, el: &winit::event_loop::ActiveEventLoop) {
+        let attributes = Window::default_attributes()
+            .with_title(&self.window_title)
+            .with_inner_size(winit::dpi::LogicalSize::new(
+                        self.initial_width.max(1.0),
+                        self.initial_height.max(1.0),
+                    ));
+        #[cfg(target_os = "macos")]
+        let attributes = {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            attributes.with_title_hidden(self.chrome_settings.tabs)
+                .with_titlebar_transparent(self.chrome_settings.tabs)
+                .with_fullsize_content_view(self.chrome_settings.tabs)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let attributes = attributes.with_decorations(!self.chrome_settings.tabs);
+        let win = Arc::new(el.create_window(attributes).unwrap());
+        let platform = Platform::new_windowed(win.clone());
+        crate::embedded_window::set_active_window(Some(win.clone()));
+        self.width = platform.logical_width();
+        self.height = platform.logical_height();
+        self.window = Some(win);
+        crate::css::set_color_scheme_preference(if self.chrome_appearance.is_dark(self.system_dark()) {
+            crate::css::ColorSchemePreference::Dark
+        } else { crate::css::ColorSchemePreference::Light });
+        let (thumb, track) = self.chrome_appearance.scrollbar_colors(self.system_dark());
+        crate::types::scrollbar_hit::set_default_scrollbar_colors(thumb, track);
+        self.applied_window_icon = None;
+        self.sync_window_icon();
+        self.platform = Some(platform);
+        if self.pending_startup.is_some() {
+            self.finish_pending_startup();
+        } else {
+            if self.tabs[self.active].history.is_empty() {
+                let start_url = self.initial_url.take().unwrap_or_else(|| self.new_tab_url.clone());
+                self.navigate(start_url);
+            } else {
+                let page_width = self.page_width();
+                let content_height = self.content_h();
+                self.tabs[self.active].view.resize(page_width, content_height);
+                self.rebuild_chrome();
+            }
+            if let Some(guest) = self.guest.as_mut() { guest.context_ready(); }
+            if self.guest.is_some() { self.tabs[self.active].view.relayout(); }
+        }
+        if self.close_requested { return; }
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    fn user_event(&mut self, _el: &winit::event_loop::ActiveEventLoop, _: ()) {
+        crate::profile::record_count(crate::profile::Phase::EventLoopUserEvent, 1);
+        self.drain_commands();
+        self.refresh_downloads();
+        if self.close_requested {
+            return;
+        }
+        self.finish_pending_startup();
+        if self.close_requested { return; }
+        let debug_redraw = self.drain_debug_commands();
+        if debug_redraw {
+            self.trace_input_timeline("redraw_request", "debug_queue", None, Some(true), None);
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, el: &winit::event_loop::ActiveEventLoop) {
+        let mut flow = ControlFlow::Wait;
+        self.collect_idle_flow(&mut flow);
+        el.set_control_flow(flow);
     }
 
     fn window_event(
@@ -3132,6 +3149,46 @@ impl BrowserApp {
         }
         self.chrome_pixmap_dirty = true;
         self.refresh_address_suggestions();
+    }
+
+    fn clear_tooltip(&mut self) -> bool {
+        self.tooltip_pending = None;
+        if self.tooltip.take().is_some() { self.retained_window_base = None; true } else { false }
+    }
+
+    /// Track the hovered element's advisory text. A new text waits out the
+    /// delay in `poll_tooltip`; moving off it hides the shown tooltip.
+    fn refresh_tooltip(&mut self) -> bool {
+        let text = if self.mouse_pos.1 >= self.chrome_height && self.chrome_menu.is_none()
+            && !self.url_focused && !self.inspect_mode {
+            self.tabs[self.active].view.hovered_tooltip()
+        } else { None };
+        let dark = self.chrome_appearance.is_dark(self.system_dark());
+        let Some(text) = text else { return self.clear_tooltip(); };
+        if self.tooltip.as_ref().is_some_and(|tooltip| tooltip.matches(&text, dark)) { return false; }
+        if self.tooltip_pending.as_ref().is_some_and(|(pending, _)| *pending == text) { return false; }
+        let changed = self.clear_tooltip();
+        self.tooltip_pending = Some((text, std::time::Instant::now() + super::tooltip::TOOLTIP_DELAY));
+        changed
+    }
+
+    /// Show a pending tooltip once its delay has passed, or wake for it.
+    fn poll_tooltip(&mut self, flow: &mut ControlFlow) {
+        let Some((_, deadline)) = self.tooltip_pending.as_ref() else { return; };
+        let deadline = *deadline;
+        if std::time::Instant::now() >= deadline {
+            let (text, _) = self.tooltip_pending.take().unwrap();
+            let dark = self.chrome_appearance.is_dark(self.system_dark());
+            self.tooltip = Some(super::tooltip::Tooltip::new(text, self.mouse_pos, dark));
+            self.retained_window_base = None;
+            if let Some(window) = &self.window { window.request_redraw(); }
+        } else {
+            match *flow {
+                ControlFlow::Poll => {}
+                ControlFlow::WaitUntil(current) if current <= deadline => {}
+                _ => *flow = ControlFlow::WaitUntil(deadline),
+            }
+        }
     }
 
     fn refresh_link_preview(&mut self) -> bool {
@@ -3312,6 +3369,12 @@ impl BrowserApp {
     fn activate_menu_action(&mut self, action: chrome::MenuAction) {
         self.chrome_menu = None;
         match action {
+            chrome::MenuAction::Back => self.go_back(),
+            chrome::MenuAction::Forward => self.go_forward(),
+            chrome::MenuAction::InspectElement(target) => {
+                self.inspect_node = target;
+                self.set_inspector(true);
+            }
             chrome::MenuAction::NewTab => self.new_tab(),
             chrome::MenuAction::NewWindow => self.new_window_requested = true,
             chrome::MenuAction::Settings => self.open_settings(),
@@ -3464,12 +3527,74 @@ impl BrowserApp {
         self.inspect_panel_pct = if visible { 0.35 } else { 0.0 };
         if !visible {
             self.inspect_node = 0;
+            if let Some(panel) = self.inspector_panel.as_mut() { panel.deactivate(); }
         }
         if self.pending_startup.is_some() { return; }
-        self.tabs[self.active].view.set_inspect_mode(visible);
+        self.tabs[self.active].view.set_inspect_mode_deferred(visible);
+        let (width, height) = (self.page_width(), self.content_h());
+        self.tabs[self.active].view.resize_deferred(width, height);
         self.relayout_active();
         if let Some(window) = &self.window {
             window.request_redraw();
+        }
+    }
+
+    fn inspect_close_hit(&self, x: f32, y: f32) -> bool {
+        self.inspect_mode && x >= self.width - 28.0 && x < self.width - 4.0
+            && y >= self.chrome_height + 4.0 && y < self.chrome_height + 28.0
+    }
+
+    fn inspector_click(&mut self, x: f32, y: f32) {
+        let action = self.inspector_panel.as_mut().and_then(|panel| panel.click(x, y));
+        self.inspector_action(action);
+    }
+
+    fn pick_inspector_element(&mut self, x: f32, y: f32) -> bool {
+        if !self.inspect_mode || !self.inspector_panel.as_ref().is_some_and(InspectorPanel::picking) { return false; }
+        let node = self.tabs[self.active].view.inspector_node_at(x, y);
+        if let Some(node) = node {
+            if let Some(panel) = self.inspector_panel.as_mut() { panel.picked(); }
+            self.inspector_action(Some(InspectorAction::Select(node)));
+        }
+        true
+    }
+
+    fn inspector_action(&mut self, action: Option<InspectorAction>) {
+        match action {
+            Some(InspectorAction::Select(node)) => {
+                self.inspect_node = node;
+                if let Some(panel) = self.inspector_panel.as_mut() { panel.cancel_editor(); }
+            }
+            Some(InspectorAction::Tab(tab)) => {
+                self.inspect_tab = tab;
+                if let Some(panel) = self.inspector_panel.as_mut() { panel.cancel_editor(); }
+            }
+            Some(InspectorAction::Close) => self.set_inspector(false),
+            Some(InspectorAction::Edit { node, name, value, attribute, remove }) => {
+                let error = self.tabs[self.active].view.edit_inspected_node(node, &name, &value, attribute, remove).err();
+                if let Some(panel) = self.inspector_panel.as_mut() { panel.edit_completed(error); }
+            }
+            Some(InspectorAction::Reveal(node)) => {
+                if let Some(mut doc) = self.tabs[self.active].view.document_mut() { doc.scroll_into_view(node); }
+                self.tabs[self.active].view.invalidate_display();
+            }
+            Some(InspectorAction::Command(command)) => {
+                let result = if inspector_command_allowed(&command) { self.handle_debug_command(&command) }
+                    else { r#"{"ok":false,"error":"Use a JSON DOM/CSS inspection command; application/window commands are not allowed here"}"#.into() };
+                if let Some(panel) = self.inspector_panel.as_mut() { panel.console_result(&command, &result); }
+            }
+            _ => {}
+        }
+    }
+
+    fn open_page_context_menu(&mut self) {
+        if let Some(request) = self.tabs[self.active].view.take_context_menu_request() {
+            if !self.window_options.default_context_menu {
+                return;
+            }
+            self.chrome_menu = Some(chrome::BrowserMenu::context(
+                request.x, request.y + self.chrome_height, request.target, self.height,
+            ));
         }
     }
 
@@ -3585,7 +3710,43 @@ impl BrowserApp {
         })
     }
 
-    fn on_event(&mut self, _el: &winit::event_loop::ActiveEventLoop, event: WindowEvent) -> bool {
+    /// The platform cursor for a CSS cursor image, from a small cache
+    /// (a page cycling cursor images reuses or evicts entries). `None` when
+    /// the platform cannot make custom cursors or the image is too large, so
+    /// the caller falls back to the keyword.
+    fn custom_cursor(&mut self, el: &winit::event_loop::ActiveEventLoop, image: &crate::browser_view::CursorImage)
+        -> Option<winit::window::CustomCursor> {
+        const CUSTOM_CURSOR_CACHE: usize = 8;
+        /// Larger cursor bitmaps fall back to the keyword (css-ui-4 §6.1
+        /// lets UAs limit cursor size; Chrome uses 128 CSS px).
+        const MAX_CURSOR_CSS_PX: f32 = 128.0;
+        let resolution = image.resolution.max(f32::MIN_POSITIVE);
+        if image.width as f32 / resolution > MAX_CURSOR_CSS_PX || image.height as f32 / resolution > MAX_CURSOR_CSS_PX {
+            return None;
+        }
+        // winit 0.30 makes macOS cursors in points (the RGBA size becomes the
+        // NSImage size); other platforms take device pixels.
+        let units_per_css_px = if cfg!(target_os = "macos") { 1.0 }
+            else { self.window.as_ref().map_or(1.0, |window| window.scale_factor() as f32) };
+        let key = (std::sync::Arc::as_ptr(&image.rgba) as usize, image.width, image.height, image.hotspot,
+            units_per_css_px.to_bits());
+        if let Some(index) = self.custom_cursors.iter().position(|(cached, _)| *cached == key) {
+            let entry = self.custom_cursors.remove(index)?;
+            let cursor = entry.1.clone();
+            self.custom_cursors.push_back(entry);
+            return Some(cursor);
+        }
+        let (rgba, width, height, (hotspot_x, hotspot_y)) = image.for_platform_units(units_per_css_px);
+        let source = winit::window::CustomCursor::from_rgba(rgba.into_owned(),
+            u16::try_from(width).ok()?, u16::try_from(height).ok()?,
+            u16::try_from(hotspot_x).ok()?, u16::try_from(hotspot_y).ok()?).ok()?;
+        let cursor = el.create_custom_cursor(source);
+        if self.custom_cursors.len() >= CUSTOM_CURSOR_CACHE { self.custom_cursors.pop_front(); }
+        self.custom_cursors.push_back((key, cursor.clone()));
+        Some(cursor)
+    }
+
+    fn on_event(&mut self, el: &winit::event_loop::ActiveEventLoop, event: WindowEvent) -> bool {
         if !matches!(event, WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::CloseRequested | WindowEvent::MouseWheel { .. }) {
             // Input publication and hit testing must observe committed geometry.
             // Wheel delivery uses the last committed scrollports; a queued
@@ -3657,6 +3818,7 @@ impl BrowserApp {
                 self.chrome_menu_pointer_capture = false;
                 self.modifiers = ModifiersState::empty();
                 self.inspect_dragging = false;
+                self.inspect_close_pressed = false;
                 let changed = self.chrome_renderer.as_mut().is_some_and(|renderer| {
                     renderer
                         .handle_window_event(&WindowEvent::Focused(false), self.chrome_doc.as_mut())
@@ -3750,10 +3912,26 @@ impl BrowserApp {
                     self.tabs[self.active].view.resize(pw, ch);
                     return true;
                 }
+                if self.inspect_mode && sx >= self.page_width() && sy >= self.chrome_height {
+                    if let Some(window) = &self.window { window.set_cursor(winit::window::CursorIcon::Default); }
+                    return self.tabs[self.active].view.handle_mouse_leave();
+                }
+                if self.inspect_mode && sy >= self.chrome_height && sx < self.page_width()
+                    && self.inspector_panel.as_ref().is_some_and(InspectorPanel::picking) {
+                    let node = self.tabs[self.active].view.inspector_node_at(sx, sy - self.chrome_height);
+                    if let Some(window) = &self.window { window.set_cursor(winit::window::CursorIcon::Crosshair); }
+                    return self.inspector_panel.as_mut().is_some_and(|panel| panel.preview_pick(node));
+                }
                 if sy >= self.chrome_height {
                     let csy = sy - self.chrome_height;
-                    let (changed, ci) = self.tabs[self.active].view.handle_mouse_move_with_cursor(sx, csy);
-                    if let Some(w) = &self.window {
+                    let dpr = self.window.as_ref().map_or(1.0, |window| window.scale_factor() as f32);
+                    let (changed, ci, image) = self.tabs[self.active].view
+                        .handle_mouse_move_with_cursor_image(sx, csy, Some(dpr));
+                    // css-ui-4 §6.1: a loaded cursor image replaces the keyword.
+                    let custom = image.and_then(|image| self.custom_cursor(el, &image));
+                    if let (Some(w), Some(cursor)) = (&self.window, custom) {
+                        w.set_cursor(cursor);
+                    } else if let Some(w) = &self.window {
                         use winit::window::CursorIcon;
                         let icon = match ci {
                             crate::CSSCursor::Pointer => CursorIcon::Pointer,
@@ -3771,9 +3949,9 @@ impl BrowserApp {
                         };
                         w.set_cursor(winit::window::Cursor::Icon(icon));
                     }
-                    return changed | self.refresh_link_preview();
+                    return changed | self.refresh_link_preview() | self.refresh_tooltip();
                 }
-                let preview_changed = self.refresh_link_preview();
+                let preview_changed = self.refresh_link_preview() | self.refresh_tooltip();
                 let page_changed = self.tabs[self.active].view.handle_mouse_leave();
                 if let Some(window) = &self.window {
                     window.set_cursor(if matches!(self.chrome_hit(sx, sy), ChromeHit::UrlBar) {
@@ -3789,11 +3967,12 @@ impl BrowserApp {
             WindowEvent::CursorLeft { .. } => {
                 self.mouse_pos = (-1.0, -1.0);
                 self.mouse_physical = (-1.0, -1.0);
-                let changed = self.refresh_link_preview();
+                let changed = self.refresh_link_preview() | self.clear_tooltip();
                 self.tabs[self.active].view.handle_mouse_leave() || changed
             }
 
             WindowEvent::MouseInput { state, button, .. } => {
+                if self.clear_tooltip() { if let Some(window) = &self.window { window.request_redraw(); } }
                 let bt: u8 = match button {
                     MouseButton::Left => 0,
                     MouseButton::Middle => 1,
@@ -3801,6 +3980,25 @@ impl BrowserApp {
                     _ => 0,
                 };
                 let (sx, sy) = self.mouse_pos;
+
+                if bt == 0 && state == ElementState::Released
+                    && self.inspector_panel.as_mut().is_some_and(InspectorPanel::take_pick_release) { return true; }
+                if bt == 0 && state == ElementState::Pressed && sy >= self.chrome_height
+                    && sx < self.page_width() && self.pick_inspector_element(sx, sy - self.chrome_height) { return true; }
+
+                if state == ElementState::Pressed && sx < self.page_width()
+                    && let Some(panel) = self.inspector_panel.as_mut() { panel.blur_editor(); }
+
+                if bt == 0 && self.inspect_close_pressed && state == ElementState::Released {
+                    self.inspect_close_pressed = false;
+                    if self.inspect_close_hit(sx, sy) { self.set_inspector(false); }
+                    return true;
+                }
+                if bt == 0 && state == ElementState::Pressed && self.chrome_menu.is_none()
+                    && self.inspect_close_hit(sx, sy) {
+                    self.inspect_close_pressed = true;
+                    return true;
+                }
 
                 if bt == 0 && (self.address_pointer_capture
                     || (state == ElementState::Pressed && matches!(self.chrome_hit(sx, sy), ChromeHit::UrlBar))) {
@@ -3845,6 +4043,7 @@ impl BrowserApp {
                 }
 
                 if state == ElementState::Pressed {
+                    if bt == 2 { self.chrome_menu = None; }
                     // Inspector vertical splitter drag start
                     if self.inspect_mode && bt == 0 {
                         let splitter_x = self.page_width();
@@ -3869,38 +4068,13 @@ impl BrowserApp {
                         let pw = self.page_width();
                         if self.inspect_mode && sx > pw + 5.0 {
                             let panel_y = sy - self.chrome_height;
-                            let content_h = self.content_h();
-                            let dom_h = content_h * self.inspect_dom_split;
                             let panel_x = sx - pw;
 
-                            if panel_y < dom_h {
-                                // Click in DOM tree — select element by line (account for scroll)
-                                let line_idx =
-                                    ((panel_y + self.inspect_dom_scroll) / 16.0) as usize;
-                                if let Some(doc) = self.tabs[self.active].view.document().as_deref()
-                                {
-                                    let mut nodes: Vec<u32> = Vec::new();
-                                    collect_dom_node_ids(&doc.root, &mut nodes, 0, 20);
-                                    if line_idx < nodes.len() {
-                                        self.inspect_node = nodes[line_idx];
-                                    }
-                                }
-                            } else {
-                                // Click in tabs area
-                                let tabs_y = panel_y - dom_h;
-                                // Element bar ~28px, then tab bar ~26px
-                                if tabs_y >= 28.0 && tabs_y < 56.0 {
-                                    // 6 tabs: Styles | Computed | Box Model | DOM | Layout | Attrs
-                                    let pw = self.width * self.inspect_panel_pct;
-                                    let tab_w = pw / 6.0;
-                                    self.inspect_tab = (panel_x / tab_w).min(5.0) as u8;
-                                }
-                            }
+                            if bt == 0 { self.inspector_click(panel_x, panel_y); }
                             return true;
                         }
                         let csy = sy - self.chrome_height;
-                        if bt == 0
-                            && self.tabs[self.active]
+                        if self.tabs[self.active]
                                 .view
                                 .handle_mouse_button_with_modifiers(
                                     HtmlEventType::MouseDown,
@@ -3915,34 +4089,6 @@ impl BrowserApp {
                         {
                             return true;
                         }
-                        // Deferred inspect setup (right-click)
-                        if bt == 2 {
-                            // First pass: read-only to get hit target
-                            let hit_nid = {
-                                if let Some(doc) = self.tabs[self.active].view.document().as_deref()
-                                {
-                                    let doc_pt = (sx + doc.scroll_x, csy + doc.scroll_y);
-                                    crate::layout::hit_test::point_to_hit_scrolled(
-                                        &doc.root,
-                                        doc_pt,
-                                        (doc.scroll_x, doc.scroll_y),
-                                        2,
-                                    )
-                                    .map(|h| h.node_id)
-                                    .filter(|&id| id != 0 && doc.get_box_by_id(id).is_some())
-                                } else {
-                                    None
-                                }
-                            };
-                            if let Some(nid) = hit_nid {
-                                self.inspect_node = nid;
-                                self.inspect_mode = true;
-                                if self.inspect_panel_pct < 0.15 {
-                                    self.inspect_panel_pct = 0.35;
-                                }
-                                self.tabs[self.active].view.set_inspect_mode(true);
-                            }
-                        }
                     }
                     return true;
                 } else {
@@ -3951,7 +4097,7 @@ impl BrowserApp {
                         self.inspect_dragging = false;
                         return true;
                     }
-                    if sy >= self.chrome_height {
+                    if sy >= self.chrome_height && sx <= self.page_width() {
                         let csy = sy - self.chrome_height;
                         self.tabs[self.active]
                             .view
@@ -3965,12 +4111,14 @@ impl BrowserApp {
                                 self.modifiers.alt_key(),
                                 self.modifiers.super_key(),
                             );
+                        self.open_page_context_menu();
                     }
                     return true;
                 }
             }
 
             WindowEvent::MouseWheel { delta, device_id, phase } => {
+                if self.clear_tooltip() { if let Some(window) = &self.window { window.request_redraw(); } }
                 if self.chrome_menu.is_some() { return false; }
                 if self.address_suggestions.as_ref().is_some_and(|s| s.contains(self.mouse_pos.0, self.mouse_pos.1)) {
                     return false;
@@ -3991,6 +4139,10 @@ impl BrowserApp {
                             (-(p.x as f32) / sf, -(p.y as f32) / sf)
                         }
                     };
+                    if self.inspect_mode && self.mouse_pos.0 >= self.page_width() {
+                        return self.inspector_panel.as_mut().is_some_and(|panel|
+                            panel.scroll(sy - self.chrome_height, dy));
+                    }
                     return self.tabs[self.active].view.handle_wheel(dx, dy);
                 }
                 let changed = self.chrome_renderer.as_mut().is_some_and(|renderer|
@@ -4004,6 +4156,12 @@ impl BrowserApp {
             }
 
             WindowEvent::KeyboardInput { event, .. } => {
+                if self.clear_tooltip() { if let Some(window) = &self.window { window.request_redraw(); } }
+                if event.state == ElementState::Pressed && matches!(event.logical_key, Key::Named(NamedKey::Escape))
+                    && self.inspector_panel.as_ref().is_some_and(InspectorPanel::picking) {
+                    if let Some(panel) = self.inspector_panel.as_mut() { panel.cancel_pick(); }
+                    return true;
+                }
                 if self.chrome_menu.is_some() {
                     if event.state == ElementState::Pressed {
                         match event.logical_key {
@@ -4021,11 +4179,33 @@ impl BrowserApp {
                     return true;
                 }
                 if event.state != ElementState::Pressed {
+                    if self.inspect_mode && !self.url_focused && self.inspector_panel.as_ref().is_some_and(InspectorPanel::editor_focused) {
+                        let action = self.inspector_panel.as_mut().and_then(|panel| panel.keyboard(
+                            crate::embedded_window::native_keyboard_dom_event(&event, self.modifiers)));
+                        self.inspector_action(action);
+                        return true;
+                    }
                     if self.url_focused {
                         return false;
                     }
                     return self.tabs[self.active].view.handle_keyboard_event(
                         crate::embedded_window::native_keyboard_dom_event(&event, self.modifiers));
+                }
+                if self.inspect_mode && !self.url_focused
+                    && !matches!(event.logical_key, Key::Named(NamedKey::F12))
+                    && self.inspector_panel.as_ref().is_some_and(InspectorPanel::editor_focused) {
+                    let action = self.inspector_panel.as_mut().and_then(|panel| panel.keyboard(
+                        crate::embedded_window::native_keyboard_dom_event(&event, self.modifiers)));
+                    self.inspector_action(action);
+                    if let Key::Character(_) = &event.logical_key
+                        && !self.modifiers.control_key() && !self.modifiers.super_key()
+                    {
+                        let mut payload = crate::embedded_window::native_keyboard_dom_event(&event, self.modifiers);
+                        payload.event_type = "keypress".into();
+                        let action = self.inspector_panel.as_mut().and_then(|panel| panel.keyboard(payload));
+                        self.inspector_action(action);
+                    }
+                    return true;
                 }
                 if let Some(shortcut) = super::input::download_shortcut(&event.logical_key, self.modifiers) {
                     if !event.repeat {
@@ -4125,21 +4305,11 @@ impl BrowserApp {
                         return true;
                     }
                     Key::Named(NamedKey::F12) => {
-                        self.inspect_mode = !self.inspect_mode;
-                        self.inspect_panel_pct = if self.inspect_mode { 0.35 } else { 0.0 };
-                        if !self.inspect_mode {
-                            self.inspect_node = 0;
-                        }
-                        self.tabs[self.active]
-                            .view
-                            .set_inspect_mode(self.inspect_mode);
+                        self.set_inspector(!self.inspect_mode);
                         return true;
                     }
                     Key::Named(NamedKey::Escape) if self.inspect_mode => {
-                        self.inspect_mode = false;
-                        self.inspect_panel_pct = 0.0;
-                        self.inspect_node = 0;
-                        self.tabs[self.active].view.set_inspect_mode(false);
+                        self.set_inspector(false);
                         return true;
                     }
                     _ => {}

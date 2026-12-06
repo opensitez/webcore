@@ -112,7 +112,88 @@ mod canvas_publication_tests;
 #[cfg(test)]
 #[path = "browser_view/completed_viewport_tests.rs"]
 mod completed_viewport_tests;
+#[cfg(test)]
+#[path = "browser_view/fragment_skipped_contents_tests.rs"]
+mod fragment_skipped_contents_tests;
+#[cfg(test)]
+#[path = "browser_view/resize_line_publication_tests.rs"]
+mod resize_line_publication_tests;
 const BACKGROUND_MEDIA_INTERVAL: Duration = Duration::from_millis(250);
+
+/// A wheel transaction keeps its first target until the pointer moves, the
+/// target leaves the document or wheel input pauses this long. Layout changes
+/// do not end it (UI Events, wheel event transactions).
+const WHEEL_TRANSACTION_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// A decoded `cursor` image ready for the platform cursor
+/// (`BrowserView::cursor_image_at`): straight RGBA pixels, the hotspot in
+/// those pixels, and the `image-set()` resolution it was chosen at (1 for a
+/// plain `url()`), so `width / resolution` CSS px is its natural size.
+#[derive(Clone, Debug)]
+pub struct CursorImage {
+    pub rgba: std::sync::Arc<Vec<u8>>,
+    pub width: u32,
+    pub height: u32,
+    pub hotspot: (u32, u32),
+    pub resolution: f32,
+}
+
+impl CursorImage {
+    /// The bitmap and hotspot for a platform cursor that counts
+    /// `units_per_css_px` of its own units per CSS pixel: the image's natural
+    /// CSS size (bitmap ÷ resolution) times that. winit 0.30 on macOS builds
+    /// the `NSImage` with the RGBA size in points (`platform_impl/macos/
+    /// cursor.rs`: `NSImage::initWithSize(width, height)`), so it takes 1;
+    /// platforms whose cursors are in device pixels take the device pixel
+    /// ratio. The bitmap is used as is when it already has that size, else
+    /// resampled (bilinear) once per platform cursor.
+    pub fn for_platform_units(&self, units_per_css_px: f32) -> (std::borrow::Cow<'_, [u8]>, u32, u32, (u32, u32)) {
+        let scale = units_per_css_px / self.resolution.max(f32::MIN_POSITIVE);
+        let width = ((self.width as f32 * scale).round() as u32).max(1);
+        let height = ((self.height as f32 * scale).round() as u32).max(1);
+        let hotspot = (((self.hotspot.0 as f32 * scale).round() as u32).min(width - 1),
+            ((self.hotspot.1 as f32 * scale).round() as u32).min(height - 1));
+        if (width, height) == (self.width, self.height) {
+            return (std::borrow::Cow::Borrowed(self.rgba.as_slice()), width, height, self.hotspot);
+        }
+        let (sw, sh) = (self.width as usize, self.height as usize);
+        let (tw, th) = (width as usize, height as usize);
+        let mut out = vec![0u8; tw * th * 4];
+        if self.rgba.len() >= sw * sh * 4 {
+            for y in 0..th {
+                let fy = ((y as f32 + 0.5) * sh as f32 / th as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
+                let (y0, ty) = (fy.floor() as usize, fy.fract());
+                let y1 = (y0 + 1).min(sh - 1);
+                for x in 0..tw {
+                    let fx = ((x as f32 + 0.5) * sw as f32 / tw as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
+                    let (x0, tx) = (fx.floor() as usize, fx.fract());
+                    let x1 = (x0 + 1).min(sw - 1);
+                    for c in 0..4 {
+                        let at = |xx: usize, yy: usize| f32::from(self.rgba[(yy * sw + xx) * 4 + c]);
+                        let top = at(x0, y0) * (1.0 - tx) + at(x1, y0) * tx;
+                        let bottom = at(x0, y1) * (1.0 - tx) + at(x1, y1) * tx;
+                        out[(y * tw + x) * 4 + c] = (top * (1.0 - ty) + bottom * ty).round() as u8;
+                    }
+                }
+            }
+        }
+        (std::borrow::Cow::Owned(out), width, height, hotspot)
+    }
+}
+
+/// The cursor a mouse move samples (`handle_mouse_move_with_cursor_image`).
+struct CursorSample {
+    keyword: Option<CSSCursor>,
+    image_dpr: Option<f32>,
+    image: Option<CursorImage>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WheelTransaction {
+    target: Option<u32>,
+    client: (f32, f32),
+    expires: Instant,
+}
 
 enum BrowserViewLoadResult {
     ParsedChunk {
@@ -126,6 +207,13 @@ enum BrowserViewLoadResult {
         url: String,
         source_bytes: usize,
         mutations: Vec<crate::DomMutation>,
+    },
+    /// The navigation loaded a standalone SVG document
+    /// (`ParsedPageLoadEvent::SvgDocument`).
+    SvgDocument {
+        load_id: usize,
+        url: String,
+        markup: String,
     },
     #[cfg(test)]
     HtmlChunk {
@@ -152,6 +240,7 @@ impl BrowserViewLoadResult {
                 Self::ParsedChunk { load_id, url, source_bytes, mutations },
             ParsedPageLoadEvent::Complete { url, source_bytes, mutations } =>
                 Self::ParsedComplete { load_id, url, source_bytes, mutations },
+            ParsedPageLoadEvent::SvgDocument { url, markup } => Self::SvgDocument { load_id, url, markup },
         }
     }
 }
@@ -286,6 +375,70 @@ mod completed_page_presentation_tests {
         assert!(BrowserView::pointer_cursor_shareable(&doc), "fixture must admit sharing");
     }
 
+    /// css-ui-4 §6.1 with css-images-4 §4.2: the first loadable cursor image
+    /// wins (a remote URL not yet in the decoded cache is skipped), its
+    /// `image-set()` option follows the device pixel ratio, the hotspot is in
+    /// the chosen bitmap's pixels, and keyword and image share one hit test.
+    #[test]
+    fn cursor_images_choose_by_density_from_one_hit_test() {
+        // Unique sources: the decoded-image cache is process-wide.
+        let svg = |w: u32, h: u32| format!("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' id='dpr-cursor' width='{w}' height='{h}'/>");
+        let extra = format!("<style>#cur{{position:absolute;left:0;top:30px;width:40px;height:20px;margin:0;\
+            cursor:url(missing-cursor.png), image-set(url(\"{}\") 1x, url(\"{}\") 2x) 2 1, pointer}}</style><p id=cur></p>",
+            svg(8, 4), svg(16, 8));
+        let mut view = Box::new(BrowserView::new(96.0, 64.0, PageLoadOptions::default()));
+        view.renderer = Renderer::from_font_system(
+            crate::layout::inline_layout::cache_test_font_system(false));
+        view.stream_frame = Some(EngineFrame::empty(96.0, 64.0));
+        let base = "https://cursor-images.test/";
+        view.stream_frame.as_mut().unwrap().start_streaming(base);
+        view.feed_streaming_chunk(base, &format!("<!doctype html><body style='margin:0'>{extra}"));
+        view.stream_frame.as_mut().unwrap().finish_loading();
+        assert!(view.update_streamed_frame_before_paint());
+        let mut pixels = Pixmap::new(96, 64).unwrap();
+        view.paint_into(&mut pixels, 0, 0, 1.0);
+        // Cursor images decode on the resource workers (`lib::push_cursor_images`
+        // schedules the option for the document's ratio); `cursor_image_at`
+        // only looks them up. Frames run until the decode lands.
+        let settle = |view: &mut BrowserView, url: &str| {
+            for _ in 0..1000 {
+                if crate::cached_decoded_image_ready(url).is_some() { return; }
+                view.update_streamed_frame_before_paint();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("{url} never decoded");
+        };
+        settle(&mut view, &svg(8, 4));
+        assert!(crate::cached_decoded_image_ready(&svg(16, 8)).is_none(), "only the 1x option is requested at ratio 1");
+        let check = |view: &BrowserView, dpr: f32, size: (u32, u32), hotspot: (u32, u32)| {
+            let before = crate::dom::top_layer::pointer_hit_samples();
+            let (keyword, image) = view.cursor_and_image_at(10.0, 40.0, Some(dpr));
+            assert_eq!(crate::dom::top_layer::pointer_hit_samples() - before, 1, "one hit test");
+            assert_eq!(keyword, CSSCursor::Pointer);
+            let image = image.expect("a cursor image");
+            assert_eq!(((image.width, image.height), image.hotspot, image.resolution), (size, hotspot, dpr));
+        };
+        check(&view, 1.0, (8, 4), (2, 1));
+        // Moving to a 2x display rescans the document's image requests
+        // (`pending_density_reselection`): the 2x option loads.
+        assert!(view.stream_frame.as_mut().unwrap().set_device_pixel_ratio(2.0));
+        settle(&mut view, &svg(16, 8));
+        check(&view, 2.0, (16, 8), (4, 2));
+        // Platform units: macOS cursors are in points (1 per CSS px), so the
+        // 2x bitmap becomes its 8×4 CSS size with the hotspot scaled down;
+        // a device-pixel platform at DPR 2 takes it as is.
+        let (_, image) = view.cursor_and_image_at(10.0, 40.0, Some(2.0));
+        let image = image.unwrap();
+        let (pixels, w, h, hotspot) = image.for_platform_units(1.0);
+        assert_eq!((pixels.len(), w, h, hotspot), (8 * 4 * 4, 8, 4, (2, 1)));
+        let (pixels, w, h, hotspot) = image.for_platform_units(2.0);
+        assert!(matches!(pixels, std::borrow::Cow::Borrowed(_)));
+        assert_eq!((w, h, hotspot), (16, 8, (4, 2)));
+        // Elsewhere, and without a requested image, only the keyword.
+        assert!(view.cursor_and_image_at(10.0, 10.0, Some(1.0)).1.is_none());
+        assert_eq!(view.cursor_at(10.0, 40.0), CSSCursor::Pointer);
+    }
+
     #[test]
     fn event_local_pointer_cursor_one_sample_exact_dpr_pixels() {
         for scale in [1.0, 2.0] {
@@ -325,7 +478,7 @@ mod completed_page_presentation_tests {
             let handler: crate::dom::events::EventHandler = Box::new(move |_, doc| {
                 // Deliberately bypass any generation bump: the callback guard,
                 // not the generation stamp, must force the post-event query.
-                Arc::make_mut(&mut doc.find_webcore_mut(id).unwrap().style).cursor = CSSCursor::Pointer;
+                Arc::make_mut(&mut doc.find_webcore_mut(id).unwrap().style).text.cursor = CSSCursor::Pointer;
             });
             let token = if idl {
                 view.document_mut().unwrap().set_event_handler(id, "onmousemove", handler).unwrap()
@@ -352,7 +505,7 @@ mod completed_page_presentation_tests {
         event_local_warm(&mut view, &mut pixels, 1.0);
         let id = view.document().unwrap().get_element_by_id("content").unwrap();
         let generation = view.document().unwrap().layout_generation;
-        Arc::make_mut(&mut view.document_mut().unwrap().find_webcore_mut(id).unwrap().style).cursor = CSSCursor::Text;
+        Arc::make_mut(&mut view.document_mut().unwrap().find_webcore_mut(id).unwrap().style).text.cursor = CSSCursor::Text;
         assert_eq!(view.document().unwrap().layout_generation, generation);
         let before = crate::dom::top_layer::pointer_hit_samples();
         assert_eq!(view.handle_mouse_move_with_cursor(10.0, 10.0).1, CSSCursor::Text);
@@ -400,8 +553,8 @@ mod completed_page_presentation_tests {
             // Force a raw text box with a distinguishable cursor. Input still
             // normalizes it to its element owner; cursor_at does not.
             let style = Arc::make_mut(&mut node.style);
-            style.display = crate::types::Display::Block;
-            style.cursor = CSSCursor::Text;
+            style.box_.display = crate::types::Display::Block;
+            style.text.cursor = CSSCursor::Text;
             node.layout.border_rect = rect;
             assert_eq!(doc.pointer_hit((72.0, 10.0), 0), Some(text));
             assert_eq!(doc.hovered_box, owner);
@@ -539,6 +692,22 @@ mod completed_page_presentation_tests {
     }
 
     #[test]
+    fn hovered_tooltip_uses_the_nearest_title_then_failed_image_alt() {
+        let (mut view, _) = painted_with_extra(1.0,
+            "<p title='Outer' style='position:fixed;left:0;top:30px;margin:0;width:96px;height:30px'>\
+             <b id=inner style='position:absolute;left:0;top:0;width:20px;height:10px'>x</b>\
+             <i title='' style='position:absolute;left:30px;top:0;width:20px;height:10px'>y</i>\
+             </p><img src='' alt=' Missing picture ' style='position:fixed;left:70px;top:2px'>");
+        let mut tooltip_at = |x: f32, y: f32| { view.handle_mouse_move(x, y); view.hovered_tooltip() };
+        assert_eq!(tooltip_at(5.0, 35.0).as_deref(), Some("Outer"), "an untitled child inherits");
+        assert_eq!(tooltip_at(35.0, 35.0), None, "an empty title hides its ancestors'");
+        assert_eq!(tooltip_at(10.0, 10.0), None, "no title anywhere");
+        assert_eq!(tooltip_at(5.0, 50.0).as_deref(), Some("Outer"));
+        assert_eq!(tooltip_at(78.0, 8.0).as_deref(), Some("Missing picture"),
+            "an untitled failed image offers its alt text");
+    }
+
+    #[test]
     fn event_local_pointer_cursor_native_control_motion_preserves_value_dpr() {
         for scale in [1.0, 2.0] {
             let (mut view, mut pixels) = painted_with_extra(scale,
@@ -663,7 +832,7 @@ mod completed_page_presentation_tests {
                             let frame = view.stream_frame.as_mut().unwrap();
                             let id = frame.doc.get_element_by_id("late").unwrap();
                             let url = "https://completed-presentation.test/late.png";
-                            let image = frame.doc.find_webcore_mut(id).unwrap();
+                            let image = frame.doc.find_webcore_for_layout_mut(id).unwrap();
                             image.attributes.insert("src", url);
                             crate::html::resolve_img_source_for_device_pixel_ratio(
                                 image, "https://completed-presentation.test/", 96.0, 64.0, scale);
@@ -759,6 +928,81 @@ mod completed_page_presentation_tests {
         (view, pixels)
     }
 
+    #[test]
+    fn svg_use_hover_switches_leaves_in_a_retained_browser_view() {
+        let (mut view, mut pixels) = painted_with_extra(1.0, concat!(
+            "<style>rect { fill: red } rect:hover { fill: green }</style>",
+            "<svg width='96' height='20' style='position:absolute;left:0;top:30px'>",
+            "<defs><g id='icon'><rect width='20' height='20'/>",
+            "<rect x='22' width='20' height='20'/></g></defs>",
+            "<use id='host' href='#icon'/></svg>",
+        ));
+        let view = view.as_mut();
+        let ink = |pixels: &Pixmap| [13, 35].map(|x| {
+            let color = pixels.pixel(x, 44).unwrap();
+            (color.red(), color.green(), color.blue())
+        });
+        let red = (255, 0, 0);
+        let green = (0, 128, 0);
+        assert_eq!(ink(&pixels), [red; 2]);
+
+        assert!(view.handle_mouse_move(10.0, 40.0));
+        view.paint_into(&mut pixels, 3, 4, 1.0);
+        assert_eq!(ink(&pixels), [green, red]);
+        if let Some(token) = view.visible_input_presentation_token() {
+            assert!(view.acknowledge_visible_input_presentation(token));
+        }
+        view.paint_into(&mut pixels, 3, 4, 1.0);
+        assert!(view.completed_viewport_presentation_key(1.0).is_some());
+        let host = view.stream_frame.as_ref().unwrap().doc.hovered_box;
+        assert!(host != 0);
+        let mut committed = Pixmap::new(96, 64).unwrap();
+        let frame = view.stream_frame.as_ref().unwrap();
+        assert!(view.renderer.render_committed_pixels(&frame.doc, &mut committed, 1.0, 96.0, 64.0));
+
+        assert!(view.handle_mouse_move(32.0, 40.0));
+        let frame = view.stream_frame.as_ref().unwrap();
+        assert_eq!(frame.doc.hovered_box, host);
+        assert_eq!(view.renderer.completed_viewport_rejection(&frame.doc, 1.0, 96.0, 64.0), Some("svg_use_hover"));
+        assert!(!view.renderer.render_committed_pixels(&frame.doc, &mut committed, 1.0, 96.0, 64.0));
+        assert!(view.completed_viewport_presentation_key(1.0).is_none());
+        view.paint_into(&mut pixels, 3, 4, 1.0);
+        assert_eq!(ink(&pixels), [red, green]);
+    }
+
+    #[test]
+    fn unfocused_input_scroll_rejects_stale_retained_viewport_before_idle() {
+        let (mut view, mut pixels) = painted_with_extra(1.0, concat!(
+            "<input id='editor' value='WWWWWWiiiiii' style='position:absolute;left:0;top:24px;",
+            "appearance:none;border:0;padding:0;width:44px;height:24px;",
+            "font:20px/1 Rune Cache Fixture;background:yellow'>",
+        ));
+        let before = pixels.data().to_vec();
+        let mut committed = Pixmap::new(96, 64).unwrap();
+        let css_box = view.stream_frame.as_ref().unwrap();
+        let id = css_box.doc.get_element_by_id("editor").unwrap();
+        let limit = css_box.doc.element_scroll_width(id) - css_box.doc.client_width(id);
+        assert!(limit > 0.0);
+        assert_eq!(css_box.doc.focused_box, 0);
+        assert!(view.renderer.render_committed_pixels(&css_box.doc, &mut committed, 1.0, 96.0, 64.0));
+        assert!(view.completed_viewport_presentation_key(1.0).is_some());
+
+        let frame = view.stream_frame.as_mut().unwrap();
+        frame.doc.element_scroll_to(id, 10000.0, 0.0);
+        assert_eq!(frame.doc.element_scroll_left(id), limit);
+        assert_eq!(view.renderer.completed_viewport_rejection(&frame.doc, 1.0, 96.0, 64.0),
+            Some("horizontal_input_scroll"));
+        assert!(!view.renderer.render_committed_pixels(&frame.doc, &mut committed, 1.0, 96.0, 64.0));
+        assert!(view.completed_viewport_presentation_key(1.0).is_none());
+        view.paint_into(&mut pixels, 3, 4, 1.0);
+        assert!(pixels.data() != before.as_slice(), "immediate paint reveals new input pixels");
+        let frame = view.stream_frame.as_mut().unwrap();
+        assert_eq!(view.renderer.completed_viewport_rejection(&frame.doc, 1.0, 96.0, 64.0), None);
+        frame.doc.run_scroll_steps();
+        view.paint_into(&mut pixels, 3, 4, 1.0);
+        assert!(view.completed_viewport_presentation_key(1.0).is_some(), "recorded offset permits reuse");
+    }
+
     const HIDDEN_PUBLICATION_CHILD: &str = "<iframe id=child style='visibility:hidden;position:absolute;left:10px;top:30px;width:24px;height:18px;border:0' srcdoc='Hidden'></iframe>";
 
     fn stationary_painted(scale: f32, property: &str, value: &str) -> (Box<BrowserView>, Pixmap, u32) {
@@ -786,6 +1030,69 @@ mod completed_page_presentation_tests {
         expected.draw_pixmap(3, 4, backing.as_ref(), &tiny_skia::PixmapPaint::default(),
             tiny_skia::Transform::identity(), None);
         expected
+    }
+
+    #[test]
+    fn scoped_transition_activation_replaces_the_retained_owner_pixels() {
+        use crate::dom::view_transition::{VtEnd, VtPhase};
+
+        let (mut view, mut pixels) = painted_with_extra(1.0, "
+            <style>
+            #content { background:red }
+            #peer { position:absolute; left:67px; top:0; width:22px; height:22px; background:blue }
+            ::view-transition-group(root), ::view-transition-image-pair(root),
+            ::view-transition-old(root), ::view-transition-new(root) { animation:none }
+            ::view-transition-old(root) { opacity:0 }
+            ::view-transition-new(root) { opacity:1 }
+            </style><div id=peer></div>");
+        let pixel = |image: &Pixmap, x, y| {
+            let color = image.pixel(x, y).unwrap();
+            (color.red(), color.green(), color.blue())
+        };
+        let (one, two, first, second) = {
+            let view = view.as_mut();
+            let doc = &mut view.stream_frame.as_mut().unwrap().doc;
+            let one = doc.get_element_by_id("content").unwrap();
+            let two = doc.get_element_by_id("peer").unwrap();
+            let (first, _) = doc.start_element_view_transition(one, vec![]);
+            let (second, _) = doc.start_element_view_transition(two, vec![]);
+            assert_eq!(view.renderer.capture_element_view_transition_old(doc, one, first), None);
+            assert_eq!(view.renderer.capture_element_view_transition_old(doc, two, second), None);
+            doc.set_attribute(one, "style", "background:lime");
+            doc.set_attribute(two, "style", "background:yellow");
+            (one, two, first, second)
+        };
+        view.update_streamed_frame_before_paint();
+        view.paint_into(&mut pixels, 3, 4, 1.0);
+        assert_eq!(pixel(&pixels, 13, 14), (255, 0, 0));
+        assert_eq!(pixel(&pixels, 76, 14), (0, 0, 255));
+        let held = view.completed_viewport_presentation_key(1.0);
+        assert!(held.is_some(), "{:?}", view.page_reuse_diagnostic(1.0));
+
+        let activate = |view: &mut BrowserView, owner, id| {
+            let doc = &mut view.stream_frame.as_mut().unwrap().doc;
+            view.renderer.activate_element_view_transition(doc, owner, id)
+        };
+        assert_eq!(activate(view.as_mut(), one, second), None);
+        assert!(view.completed_viewport_presentation_key(1.0) == held);
+        assert_eq!(activate(view.as_mut(), one, first), None);
+        let frame = view.stream_frame.as_ref().unwrap();
+        assert_eq!(view.renderer.completed_viewport_rejection(&frame.doc, 1.0, view.width, view.height),
+            Some("scoped_view_transition_frame"));
+        assert!(view.completed_viewport_presentation_key(1.0).is_none());
+        view.paint_into(&mut pixels, 3, 4, 1.0);
+        assert_eq!(pixel(&pixels, 13, 14), (0, 255, 0));
+        assert_eq!(pixel(&pixels, 76, 14), (0, 0, 255));
+
+        let doc = &mut view.stream_frame.as_mut().unwrap().doc;
+        assert_eq!(doc.active_element_view_transition(one).unwrap().phase, VtPhase::Animating);
+        assert_eq!(doc.active_element_view_transition(two).unwrap().phase, VtPhase::UpdateCallbackCalled);
+        assert_eq!(doc.element_view_transition_frame(one, first), Some(VtEnd::Finished(first)));
+        assert_eq!(doc.active_element_view_transition(two).unwrap().id, second);
+        view.update_streamed_frame_before_paint();
+        view.paint_into(&mut pixels, 3, 4, 1.0);
+        assert_eq!(pixel(&pixels, 13, 14), (0, 255, 0));
+        assert_eq!(pixel(&pixels, 76, 14), (0, 0, 255));
     }
 
     #[test]
@@ -837,7 +1144,9 @@ mod completed_page_presentation_tests {
                         element_id: id, animation: crate::types::ParsedAnimation::default(),
                         start_time: Instant::now(), paused_at: None, start_event_fired: false,
                         last_iteration_event: 0, list_order: 0, end_event_fired: false,
-                        phase: crate::types::AnimationPhase::Active,
+                        phase: crate::types::AnimationPhase::Active, script_play_state: None,
+                        web_animation: false, persist_view_transition_target: false, script_timing: false,
+                        effect_override: Default::default(), playback_rate: 1.0,
                     }),
                     1 => { view.stream_frame.as_mut().unwrap().doc.transition_states.insert(id, Vec::new()); }
                     2 => view.stream_frame.as_mut().unwrap().doc.style_dirty = true,
@@ -1306,6 +1615,14 @@ struct ExternalVideoOverlayIndex {
 }
 
 /// Opaque browser-page area. This is the unit a GUI toolkit should embed.
+/// An uncanceled page context-menu request. Embedders choose their own UI.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContextMenuRequest {
+    pub target: u32,
+    pub x: f32,
+    pub y: f32,
+}
+
 pub struct BrowserView {
     renderer: Renderer,
     visual_zoom: visual_zoom::VisualZoom,
@@ -1326,6 +1643,7 @@ pub struct BrowserView {
     stream_needs_layout: bool,
     stream_layout_committed: bool,
     background_geometry_preparation: bool,
+    viewport_first_layout: bool,
     checkpoint_native_presentation: bool,
     checkpoint_paint: Option<BrowserCheckpointPaint>,
     #[cfg(test)]
@@ -1337,6 +1655,8 @@ pub struct BrowserView {
     embedded_visual_deferred: bool,
     html_parse_backlog: bool,
     interaction_layout_pending: bool,
+    /// Target of the current wheel transaction, reused while it holds.
+    wheel_transaction: Option<WheelTransaction>,
     native_caret_reveal_pending: bool,
     url: String,
     title: String,
@@ -1348,6 +1668,7 @@ pub struct BrowserView {
     input_background_turn_due: bool,
     pointer_position: (f32, f32),
     native_selection_drag: Option<(u32, usize)>,
+    context_menu_request: Option<ContextMenuRequest>,
     next_frame_deadline: Option<Instant>,
     last_stream_frame_update: Option<Instant>,
     navigation_paint_started: Option<Instant>,
@@ -1538,42 +1859,49 @@ fn layout_bytes(layout: &crate::types::LayoutBox) -> usize {
 fn style_string_bytes(style: &crate::types::ComputedStyle) -> usize {
     let mut bytes = 0usize;
     macro_rules! add {
-        ($field:ident) => {
-            bytes = bytes.saturating_add(string_bytes(&style.$field));
+        ($($field:ident).+) => {
+            bytes = bytes.saturating_add(string_bytes(&style.$($field).+));
         };
     }
-    add!(font_family);
-    add!(custom_list_style_type);
-    add!(grid_column_start_name);
-    add!(grid_column_end_name);
-    add!(grid_row_start_name);
-    add!(grid_row_end_name);
-    add!(grid_area);
-    bytes = bytes.saturating_add(style.text_overflow.heap_bytes());
-    add!(font_variant_alternates);
-    add!(font_variant_caps);
-    add!(font_variant_east_asian);
-    add!(font_variant_emoji);
-    add!(font_variant_ligatures);
-    add!(font_variant_numeric);
-    add!(font_variant_position);
+    add!(font.font_family);
+    add!(text.custom_list_style_type);
+    add!(layout.grid_column_start_name);
+    add!(layout.grid_column_end_name);
+    add!(layout.grid_row_start_name);
+    add!(layout.grid_row_end_name);
+    add!(layout.grid_area);
+    bytes = bytes.saturating_add(style.box_.text_overflow.heap_bytes());
+    add!(font.font_variant_alternates);
+    add!(font.font_variant_caps);
+    add!(font.font_variant_east_asian);
+    add!(font.font_variant_emoji);
+    add!(font.font_palette);
+    add!(font.font_variant_ligatures);
+    add!(font.font_variant_numeric);
+    add!(font.font_variant_position);
     add!(before_content);
     add!(after_content);
     add!(marker_content);
-    add!(border_image_source);
-    add!(border_image_slice);
-    add!(border_image_width);
-    add!(border_image_outset);
-    add!(border_image_repeat);
-    add!(background_image_url);
-    add!(text_combine_upright);
+    add!(border.border_image_source);
+    add!(border.border_image_slice);
+    add!(border.border_image_width);
+    add!(border.border_image_outset);
+    add!(border.border_image_repeat);
+    add!(background.background_image_url);
+    add!(text.text_combine_upright);
     add!(container_name);
-    add!(list_style_image);
-    add!(text_decoration_skip_ink);
-    add!(text_emphasis_style);
-    add!(text_emphasis_position);
-    add!(text_wrap);
-    add!(background_blend_mode);
+    add!(text.list_style_image);
+    add!(text.text_decoration_skip_ink);
+    add!(text.text_emphasis_style);
+    add!(text.text_emphasis_position);
+    add!(text.ruby_position);
+    add!(text.ruby_align);
+    add!(text.ruby_overhang);
+    add!(text.text_justify);
+    add!(text.text_autospace);
+    add!(text.text_spacing_trim);
+    bytes = bytes.saturating_add(style.text.hyphenate_character.as_deref().map_or(0, string_bytes));
+    add!(background.background_blend_mode);
     add!(overflow_anchor);
     add!(overflow_clip_margin);
     add!(anchor_name);
@@ -1586,9 +1914,9 @@ fn style_string_bytes(style: &crate::types::ComputedStyle) -> usize {
     add!(scrollbar_gutter);
     add!(appearance);
     add!(field_sizing);
-    add!(interpolate_size);
+    add!(text.interpolate_size);
     add!(margin_trim);
-    add!(forced_color_adjust);
+    add!(text.forced_color_adjust);
     bytes
 }
 
@@ -1600,23 +1928,23 @@ fn style_bytes(
         .saturating_add(style_string_bytes(style))
         .saturating_add(
             style
-                .box_shadow
+                .effects.box_shadow
                 .capacity()
                 .saturating_mul(std::mem::size_of::<crate::types::BoxShadow>()),
         )
         .saturating_add(
             style
-                .grid_col_line_names
+                .layout.grid_col_line_names
                 .capacity()
                 .saturating_mul(std::mem::size_of::<(String, Vec<usize>)>()),
         )
         .saturating_add(
             style
-                .grid_row_line_names
+                .layout.grid_row_line_names
                 .capacity()
                 .saturating_mul(std::mem::size_of::<(String, Vec<usize>)>()),
         );
-    for map in [&style.grid_col_line_names, &style.grid_row_line_names] {
+    for map in [&style.layout.grid_col_line_names, &style.layout.grid_row_line_names] {
         for (key, value) in map {
             bytes = bytes.saturating_add(string_bytes(key)).saturating_add(
                 value
@@ -1646,6 +1974,8 @@ fn style_bytes(
         bytes = bytes.saturating_add(std::mem::size_of_val(rare.as_ref()));
     }
     bytes = bytes.saturating_add(crate::css::box_alignment::retained_heap_bytes(style));
+    bytes = bytes.saturating_add(crate::css::grid_parse::retained_grid_placement_heap_bytes(style, seen_custom_props));
+    bytes = bytes.saturating_add(crate::css::decoration_thickness::retained_heap_bytes(style, seen_custom_props));
     macro_rules! boxed_style {
         ($field:ident) => {
             if let Some(child) = &style.$field {
@@ -1892,6 +2222,7 @@ impl BrowserView {
         mut options: PageLoadOptions,
         renderer: Renderer,
     ) -> Self {
+        crate::prewarm_http_clients();
         crate::css::initialize_ua_stylesheet();
         let (tx, rx) = mpsc::channel();
         #[cfg(not(test))]
@@ -1917,6 +2248,7 @@ impl BrowserView {
             stream_needs_layout: false,
             stream_layout_committed: false,
             background_geometry_preparation: false,
+            viewport_first_layout: false,
             checkpoint_native_presentation: false,
             checkpoint_paint: None,
             #[cfg(test)]
@@ -1928,6 +2260,7 @@ impl BrowserView {
             embedded_visual_deferred: false,
             html_parse_backlog: false,
             interaction_layout_pending: false,
+            wheel_transaction: None,
             native_caret_reveal_pending: false,
             url: String::new(),
             title: String::new(),
@@ -1939,6 +2272,7 @@ impl BrowserView {
             input_background_turn_due: false,
             pointer_position: (0.0, 0.0),
             native_selection_drag: None,
+            context_menu_request: None,
             next_frame_deadline: None,
             last_stream_frame_update: None,
             navigation_paint_started: None,
@@ -2005,6 +2339,7 @@ impl BrowserView {
 
     /// Attach an existing live DOM without serializing or replacing its nodes.
     pub fn attach_document(&mut self, document: crate::browser::BrowserDocument) {
+        self.reset_touch_for_document_switch();
         self.renderer.reset_native_progress();
         if let Some(previous) = &self.doc { previous.set_wake_callback(None); }
         document.set_wake_callback(self.wake.clone());
@@ -2368,6 +2703,8 @@ impl BrowserView {
                 visual_changed = true;
             }
             self.stream_needs_layout = false;
+            visual_changed |= self.renderer.invalidate_horizontal_input_scrolls(&frame.doc,
+                update.horizontal_input_scrolls.iter().copied());
             visual_changed |= self.renderer.apply_native_progress_tick(&update.native_progress);
             let body_committed = frame.has_committed_body_layout();
             visual_changed |= !self.stream_layout_committed && body_committed;
@@ -2455,7 +2792,8 @@ impl BrowserView {
                                 else { return true; };
                             let id = match &result {
                                 BrowserViewLoadResult::ParsedChunk { load_id, .. }
-                                | BrowserViewLoadResult::ParsedComplete { load_id, .. } => *load_id,
+                                | BrowserViewLoadResult::ParsedComplete { load_id, .. }
+                                | BrowserViewLoadResult::SvgDocument { load_id, .. } => *load_id,
                                 #[cfg(test)]
                                 BrowserViewLoadResult::HtmlChunk { load_id, .. }
                                 | BrowserViewLoadResult::Complete { load_id, .. } => *load_id,
@@ -2560,6 +2898,8 @@ impl BrowserView {
         if update.scroll.element_changed {
             self.renderer.invalidate_scroll_display_list();
         }
+        visual_changed |= self.renderer.invalidate_horizontal_input_scrolls(&frame.doc,
+            update.horizontal_input_scrolls.iter().copied());
         if let Some(delta) = &update.ordinary_hover_paint_delta {
             if !update.resource_paint_rects.is_empty()
                 || !self.renderer.invalidate_ordinary_hover_paint_delta(&frame.doc, delta)
@@ -2631,11 +2971,19 @@ impl BrowserView {
             frame.set_geometry_preparation_enabled(self.background_geometry_preparation);
             frame.set_initial_cascade_preparation_enabled(
                 self.background_geometry_preparation && self.stream_paint_ready);
+            frame.set_viewport_first_layout(self.viewport_first_layout);
             frame.set_media_presentation_gating(self.media_presentation_gating);
             frame.engine.font_system = Some(font_system);
             frame.engine.resource_cache_dir = cache_dir.clone();
         }
         self.renderer.layout_engine().resource_cache_dir = cache_dir;
+    }
+
+    /// Lay out the viewport first on owner passes; block flow below it follows
+    /// on later frames.
+    pub fn set_viewport_first_layout(&mut self, enabled: bool) {
+        self.viewport_first_layout = enabled;
+        if let Some(frame) = self.stream_frame.as_mut() { frame.set_viewport_first_layout(enabled); }
     }
 
     /// Prepare eligible initial cascade and geometry-only updates on owned snapshots.
@@ -2716,6 +3064,32 @@ impl BrowserView {
         if doc.is_inert(doc.hovered_box) { return None; }
         crate::layout::hit_test::link_for_pointer_target(&doc.root, doc.hovered_box)
             .map(|href| resolve_url(&href, &doc.base_url))
+    }
+
+    /// The advisory text to show as a tooltip for the hovered element: the
+    /// nearest `title` attribute (HTML §6.4: an empty one hides its
+    /// ancestors'), else the alt text of a hovered image that shows it.
+    pub fn hovered_tooltip(&self) -> Option<String> {
+        if self.pointer_position.0 < 0.0 || self.pointer_position.1 < 0.0 { return None; }
+        if let Some(id) = self.hovered_embedded {
+            return self.embedded_views.get(&id)?.view.hovered_tooltip();
+        }
+        let doc = self.document()?;
+        if doc.hovered_box == 0 || doc.is_inert(doc.hovered_box) { return None; }
+        let mut id = doc.hovered_box;
+        while id != 0 && doc.node_type(id) != 1 { id = doc.parent_node(id); }
+        let hovered = id;
+        while id != 0 && doc.node_type(id) == 1 {
+            if let Some(title) = doc.get_attribute(id, "title") {
+                let title = title.trim().to_string();
+                return (!title.is_empty()).then_some(title);
+            }
+            id = doc.parent_node(id);
+        }
+        doc.find_webcore(hovered)
+            .and_then(|node| node.html_image_alternative_text())
+            .map(|alt| alt.trim().to_string())
+            .filter(|alt| !alt.is_empty())
     }
 
     pub fn title(&self) -> &str {
@@ -3091,9 +3465,11 @@ impl BrowserView {
     pub fn set_visual_zoom(&mut self, scale: f32, anchor: Option<(f32, f32)>) -> bool {
         let anchor = anchor.unwrap_or((self.width * 0.5, self.height * 0.5));
         let pointer = self.visual_pointer_position();
+        let before = self.visual_zoom;
         if !self.visual_zoom.set(scale, anchor, (self.width, self.height)) {
             return false;
         }
+        self.report_visual_viewport_change(before);
         self.visual_zoom_redraw = true;
         self.set_retained_scroll_native(false);
         self.set_retained_pictures_native(false);
@@ -3119,10 +3495,36 @@ impl BrowserView {
             (y - self.visual_zoom.offset.1) * self.visual_zoom.scale())
     }
 
+    /// cssom-view-1 §12: a pinch-zoom scale change fires `resize` at the
+    /// document's `visualViewport`, and a pan fires `scroll` there.
+    fn report_visual_viewport_change(&mut self, before: visual_zoom::VisualZoom) {
+        let (resized, scrolled) = (before.scale != self.visual_zoom.scale,
+            before.offset != self.visual_zoom.offset);
+        if !resized && !scrolled { return; }
+        // Viewport events change no DOM, so they bypass the editing accessor
+        // and its invalidation. The scroll event waits for the scroll steps.
+        let report = |doc: &mut Document| {
+            if resized { doc.fire_visual_viewport_resize(); }
+            if scrolled {
+                let target = crate::dom::events::VISUAL_VIEWPORT_TARGET;
+                doc.queue_scroll_event(target);
+                // A pinch pan completes after the user-scroll quiet period.
+                doc.note_user_scroll(target, std::time::Instant::now());
+            }
+        };
+        if let Some(frame) = self.stream_frame.as_mut() {
+            report(&mut frame.doc);
+        } else if let Some(document) = self.doc.as_ref() {
+            report(&mut document.write_trusted());
+        }
+    }
+
     /// Pan the magnified viewport using view-local logical scroll deltas.
     pub fn pan_visual_zoom(&mut self, dx: f32, dy: f32) -> bool {
         let pointer = self.visual_pointer_position();
+        let before = self.visual_zoom;
         if !self.visual_zoom.pan((dx, dy), (self.width, self.height)) { return false; }
+        self.report_visual_viewport_change(before);
         self.visual_zoom_redraw = true;
         self.handle_mouse_move(pointer.0, pointer.1);
         self.wake();
@@ -3149,6 +3551,55 @@ impl BrowserView {
     }
 
     pub fn set_inspect_mode(&mut self, on: bool) -> bool {
+        self.set_inspect_mode_with_layout(on, true)
+    }
+
+    pub(crate) fn set_inspect_mode_deferred(&mut self, on: bool) -> bool {
+        self.set_inspect_mode_with_layout(on, false)
+    }
+
+    pub(crate) fn inspector_node_at(&self, x: f32, y: f32) -> Option<u32> {
+        if x < 0.0 || y < 0.0 || x >= self.width || y >= self.height { return None; }
+        let (x, y) = self.visual_zoom.point((x, y));
+        let doc = self.active_doc()?;
+        let hit = crate::layout::hit_test::point_to_hit_scrolled(&doc.root,
+            (x + doc.scroll_x, y + doc.scroll_y), (doc.scroll_x, doc.scroll_y), 0)?;
+        crate::dom::events::EventTargetMap::propagation_path(&doc.root, hit.node_id).into_iter().rev()
+            .map(|(id, _)| id).find(|id| doc.node_type(*id) == 1)
+    }
+
+    pub(crate) fn edit_inspected_node(&mut self, node: u32, name: &str, value: &str,
+        attribute: bool, remove: bool) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() { return Err("Name is required".into()); }
+        if !attribute && !remove && !value.trim().is_empty() {
+            let (value, _) = crate::dom::api::split_important_suffix(value);
+            let property = if name.starts_with("--") { name.to_owned() } else { name.to_ascii_lowercase() };
+            if !crate::css::parser::declaration_is_valid(&property, &value) {
+                return Err("Invalid or unsupported CSS declaration".into());
+            }
+        }
+        {
+            let mut doc = self.document_mut().ok_or("No document")?;
+            if doc.get_node(node).is_none() || doc.node_type(node) != 1 { return Err("Select an element to edit".into()); }
+            if attribute {
+                if remove { doc.remove_attribute(node, name); }
+                else {
+                    doc.set_attribute(node, name, value);
+                    if doc.get_attribute(node, name).as_deref() != Some(value) { return Err("Invalid attribute name".into()); }
+                }
+            } else { doc.set_style_property(node, name, if remove { "" } else { value }); }
+        }
+        self.inspector_mutation_complete();
+        Ok(())
+    }
+
+    pub(crate) fn inspector_mutation_complete(&mut self) {
+        self.queue_interaction_layout();
+        self.invalidate_display();
+    }
+
+    fn set_inspect_mode_with_layout(&mut self, on: bool, immediate: bool) -> bool {
         // An unchanged inspector state must not dirty styles or discovery caches.
         match self.active_doc() {
             None => return false,
@@ -3168,7 +3619,10 @@ impl BrowserView {
             });
         }
         drop(doc);
-        if on { self.layout_active(); }
+        if on {
+            if immediate { self.layout_active(); }
+            else { self.queue_interaction_layout(); }
+        }
         self.invalidate_backing();
         self.wake();
         true
@@ -3225,6 +3679,14 @@ impl BrowserView {
     }
 
     pub fn resize(&mut self, width: f32, height: f32) {
+        self.resize_with_layout(width, height, true);
+    }
+
+    pub(crate) fn resize_deferred(&mut self, width: f32, height: f32) {
+        self.resize_with_layout(width, height, false);
+    }
+
+    fn resize_with_layout(&mut self, width: f32, height: f32, immediate: bool) {
         let width = width.max(1.0);
         let height = height.max(1.0);
         if self.width == width && self.height == height {
@@ -3234,7 +3696,15 @@ impl BrowserView {
         self.height = height;
         self.visual_zoom.pan((0.0, 0.0), (self.width, self.height));
         self.invalidate_backing();
-        self.layout_active();
+        if immediate {
+            // A scroll-only frame uses the previous viewport geometry. An
+            // immediate resize must lay out the new viewport before paint.
+            self.scroll_priority_frame = false;
+            self.layout_active();
+        } else {
+            self.interaction_layout_pending = true;
+            if self.stream_frame.is_some() { self.stream_needs_layout = true; }
+        }
         self.wake();
     }
 
@@ -3243,6 +3713,7 @@ impl BrowserView {
     }
 
     pub fn navigate(&mut self, url: String) {
+        self.context_menu_request = None;
         self.document_navigation_pending = true;
         if self.navigate_fragment(&url, false) {
             return;
@@ -3362,6 +3833,7 @@ impl BrowserView {
     /// Navigate to a history entry. Restoring a cached entry preserves its DOM,
     /// computed styles, layout, form state, and scroll position.
     pub fn navigate_history(&mut self, url: String, entry_id: u64, restore: bool) {
+        self.context_menu_request = None;
         self.empty_embedded_discovery = None;
         self.embedded_discovery = None;
         self.document_navigation_pending = false;
@@ -3435,7 +3907,9 @@ impl BrowserView {
                     frame.note_history_geometry_invalidation();
                     frame.invalidate_native_progress_discovery();
                     frame.doc.navigation_url = Some(url);
-                    frame.doc.style_dirty = true;
+                    // Cached styles and geometry are exact for this document. The
+                    // next update reapplies a changed viewport, color scheme or
+                    // pixel ratio; :visited resolves at paint.
                     if let Some(scroll) = scroll {
                         frame.doc.scroll_x = scroll.0;
                         frame.doc.scroll_y = scroll.1;
@@ -3479,8 +3953,16 @@ impl BrowserView {
         std::mem::take(&mut self.document_navigation_pending)
     }
 
+    fn reset_touch_for_document_switch(&mut self) {
+        self.renderer.reset_platform_touch_gesture();
+        if let Some(mut doc) = self.active_doc_mut() {
+            doc.cancel_touch_contacts();
+        }
+    }
+
     fn cache_current_history_page(&mut self) {
         let _profile = crate::profile::span(crate::profile::Phase::NavigationHistoryStore);
+        self.reset_touch_for_document_switch();
         self.remember_current_history_entry();
         self.set_embedded_media_playback(false);
         if let Some(frame) = self.stream_frame.as_mut() {
@@ -3537,6 +4019,7 @@ impl BrowserView {
     }
 
     fn navigate_with_options(&mut self, url: String, options: PageLoadOptions) {
+        self.context_menu_request = None;
         self.empty_embedded_discovery = None;
         self.embedded_discovery = None;
         let prepared = prepare_browser_navigation(url, options, self.wake.clone());
@@ -3699,7 +4182,8 @@ impl BrowserView {
             if self.first_stream_paint_pending()
                 && matches!(&result,
                     BrowserViewLoadResult::ParsedChunk { .. }
-                    | BrowserViewLoadResult::ParsedComplete { .. })
+                    | BrowserViewLoadResult::ParsedComplete { .. }
+                    | BrowserViewLoadResult::SvgDocument { .. })
             {
                 crate::profile::record_count(crate::profile::Phase::IdleHtmlPresentationWait, 1);
                 self.deferred_load_result = Some(result);
@@ -3737,6 +4221,26 @@ impl BrowserView {
                     budget.work_started.set(true);
                     self.feed_preparsed_chunk_ready(&url, source_bytes, &mutations, &mut html_postprocessing);
                     completed = Some((url, String::new()));
+                }
+                BrowserViewLoadResult::SvgDocument { load_id, url, markup }
+                    if load_id == self.load_id =>
+                {
+                    budget.work_started.set(true);
+                    if self.active_doc().is_none_or(|doc| doc.navigation_url.is_none()) {
+                        self.url = url.clone();
+                    }
+                    // The stream frame for this navigation, then the whole
+                    // document at once; the `ParsedComplete` that follows
+                    // (no mutations) completes the load.
+                    self.feed_streaming_chunk(&url, "");
+                    if let Some(frame) = self.stream_frame.as_mut() {
+                        frame.load_svg_from_navigation(&markup, &url, self.embedded_sandbox.opaque_origin);
+                    }
+                    self.streamed_html_len = markup.len();
+                    self.stream_paint_ready = true;
+                    self.stream_needs_layout = true;
+                    self.loading = true;
+                    changed = true;
                 }
                 #[cfg(test)]
                 BrowserViewLoadResult::HtmlChunk { load_id, url, html }
@@ -3827,7 +4331,20 @@ impl BrowserView {
             }
             self.wake();
         }
-        changed | self.update_embedded_views_with_budget(budget)
+        // HTML §8.1.7.3: an attached document's queued element tasks run on
+        // the view's next turn (a stream frame drains its own in
+        // `update_frame`).
+        if self.stream_frame.is_none() && self.active_doc().is_some_and(|doc| doc.has_pending_tasks())
+            && let Some(mut doc) = self.active_doc_mut()
+        {
+            doc.run_queued_tasks();
+            changed = true;
+        }
+        let changed = changed | self.update_embedded_views_with_budget(budget);
+        if self.stream_frame.is_none() && self.active_doc().is_some_and(|doc| doc.has_pending_tasks()) {
+            self.wake();
+        }
+        changed
     }
 
     pub fn drain_pending_navigation(&mut self) -> bool {
@@ -3857,6 +4374,9 @@ impl BrowserView {
             self.empty_embedded_discovery = None;
             self.embedded_discovery = None;
             if let Some(frame) = self.stream_frame.as_mut() {
+                frame.doc.run_queued_tasks();
+                self.renderer.invalidate_horizontal_input_scrolls(&frame.doc,
+                    frame.doc.pending_horizontal_input_scrolls());
                 frame.doc.run_scroll_steps();
             }
         }
@@ -3904,6 +4424,13 @@ impl BrowserView {
     }
 
     pub fn drive_idle(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        let mut flow = ControlFlow::Wait;
+        let changed = self.collect_idle_flow(&mut flow);
+        event_loop.set_control_flow(flow);
+        changed
+    }
+
+    pub(crate) fn collect_idle_flow(&mut self, flow: &mut ControlFlow) -> bool {
         let visual_zoom_redraw = std::mem::take(&mut self.visual_zoom_redraw);
         let input_priority = self.visible_input_priority_at(Instant::now());
         let (changed, deferred_update, stream_layout_changed) = self.update_idle_frame();
@@ -3912,9 +4439,9 @@ impl BrowserView {
             let (stream_needs_wake, stream_needs_redraw) = self.stream_idle_state();
             if scroll_priority {
                 self.next_frame_deadline = None;
-                event_loop.set_control_flow(ControlFlow::WaitUntil(
+                *flow = ControlFlow::WaitUntil(
                     Instant::now() + Duration::from_millis(1),
-                ));
+                );
             } else if stream_needs_wake || deferred_update {
                 let deadline = next_frame_deadline(
                     self.next_frame_deadline,
@@ -3922,22 +4449,22 @@ impl BrowserView {
                     self.stream_frame_interval(),
                 );
                 self.next_frame_deadline = Some(deadline);
-                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+                *flow = ControlFlow::WaitUntil(deadline);
             } else {
                 self.next_frame_deadline = None;
-                event_loop.set_control_flow(ControlFlow::Wait);
+                *flow = ControlFlow::Wait;
             }
             scroll_priority || stream_layout_changed || (stream_needs_redraw && !deferred_update)
         } else if let Some(pending) = self.visible_input_presentation.filter(|_| input_priority) {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(pending.deadline));
+            *flow = ControlFlow::WaitUntil(pending.deadline);
             self.visible_input_painted.is_none()
         } else {
             let mut doc = self.doc.as_ref().map(|document| document.write_trusted());
             if let Some(document) = &self.doc
                 && document.take_external_writes()
             { self.renderer.invalidate_native_progress_discovery(); }
-            let parent_redraw = self.renderer.drive_document_idle(
-                event_loop,
+            let parent_redraw = self.renderer.collect_document_idle_flow(
+                flow,
                 doc.as_deref_mut(),
                 self.width,
                 self.height,
@@ -3950,17 +4477,9 @@ impl BrowserView {
                 );
                 // The document renderer may already need an earlier animation,
                 // resource or caret tick. Never postpone that for hidden media.
-                match event_loop.control_flow() {
-                    ControlFlow::WaitUntil(parent_deadline) => {
-                        let deadline = parent_deadline.min(child_deadline);
-                        self.next_frame_deadline = Some(deadline);
-                        event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
-                    }
-                    ControlFlow::Poll => {}
-                    _ => {
-                        self.next_frame_deadline = Some(child_deadline);
-                        event_loop.set_control_flow(ControlFlow::WaitUntil(child_deadline));
-                    }
+                *flow = crate::scheduling::merge_idle_control_flow(*flow, ControlFlow::WaitUntil(child_deadline));
+                if let ControlFlow::WaitUntil(deadline) = *flow {
+                    self.next_frame_deadline = Some(deadline);
                 }
             }
             parent_redraw || child_redraw
@@ -3968,7 +4487,7 @@ impl BrowserView {
         if needs_redraw {
             self.invalidate_backing();
         }
-        match event_loop.control_flow() {
+        match *flow {
             ControlFlow::Wait => crate::profile::record_count(crate::profile::Phase::IdleSchedulerWait, 1),
             ControlFlow::WaitUntil(_) => crate::profile::record_count(crate::profile::Phase::IdleSchedulerTimer, 1),
             _ => {}
@@ -4168,7 +4687,8 @@ impl BrowserView {
                 && cached.context.zoom == self.renderer.zoom
                 && frame.visible_geometry_checkpoint_for(&cached.identity).is_some()
                 && cached.paint.input_generation() == snapshot.input_generation
-                && cached.paint.visible_band() == snapshot.visible_band);
+                && cached.paint.visible_band() == snapshot.visible_band
+                && cached.paint.scroll_height() == snapshot.scroll_height);
         if !reuse {
             self.checkpoint_paint = None;
             let context = CheckpointPaintContext {
@@ -4228,7 +4748,7 @@ impl BrowserView {
     fn held_current_html_chunk(&self) -> bool {
         self.deferred_load_result.as_ref().is_some_and(|result| match result {
             BrowserViewLoadResult::ParsedChunk { load_id, .. } => *load_id == self.load_id,
-            BrowserViewLoadResult::ParsedComplete { .. } => false,
+            BrowserViewLoadResult::ParsedComplete { .. } | BrowserViewLoadResult::SvgDocument { .. } => false,
             #[cfg(test)]
             BrowserViewLoadResult::HtmlChunk { load_id, .. } => *load_id == self.load_id,
             #[cfg(test)]
@@ -4304,7 +4824,10 @@ impl BrowserView {
     }
 
     fn completed_visible_children_current(&self, scale: f32) -> bool {
+        let parent_scale = scale;
         self.embedded_views.iter().filter(|(_, child)| child.visible).all(|(id, child)| {
+            // A zoomed frame paints at the parent scale times its zoom.
+            let scale = child.paint_scale(parent_scale);
             if child.dirty || child.scale != scale
                 || child.view.embedded_views.values().any(|nested| nested.visible) {
                 return false;
@@ -4590,14 +5113,19 @@ impl BrowserView {
         {
             self.ensure_streamed_layout_current();
         }
+        // A settled resize can publish a dependency-closed viewport before its
+        // offscreen tail finishes, just like the initial streamed layout.
+        if self.paint_visible_checkpoint(target, x, y, scale) {
+            crate::profile::finish_scroll_paint();
+            self.scroll_priority_frame = false;
+            return;
+        }
         if self.stream_content_uncommitted() {
-            if !self.paint_visible_checkpoint(target, x, y, scale) {
-                let view_w = ((self.width * scale).ceil() as u32).max(1).min(target.width());
-                let view_h = ((self.height * scale).ceil() as u32).max(1).min(target.height());
-                if let Some(color) = self.stream_canvas_color {
-                    fill_stream_canvas(target, x, y, view_w, view_h, color, self.embedded_depth > 0);
-                } else { fill_placeholder(target, x, y, view_w, view_h); }
-            }
+            let view_w = ((self.width * scale).ceil() as u32).max(1).min(target.width());
+            let view_h = ((self.height * scale).ceil() as u32).max(1).min(target.height());
+            if let Some(color) = self.stream_canvas_color {
+                fill_stream_canvas(target, x, y, view_w, view_h, color, self.embedded_depth > 0);
+            } else { fill_placeholder(target, x, y, view_w, view_h); }
             crate::profile::finish_scroll_paint();
             self.scroll_priority_frame = false;
             return;
@@ -4707,7 +5235,7 @@ impl BrowserView {
         let complete_visible_viewport = x >= 0 && y >= 0 && full_view_w > 0.0 && full_view_h > 0.0
             && (x as f64 + f64::from(full_view_w)) <= f64::from(target.width())
             && (y as f64 + f64::from(full_view_h)) <= f64::from(target.height());
-        if painted_content && complete_visible_viewport
+        if painted_content && complete_visible_viewport && self.visible_input_presentation.is_some()
             && !self.interaction_layout_pending && !self.stream_needs_layout
             && self.active_doc().is_some_and(|doc|
                 !doc.style_dirty && !doc.native_state_dirty && !doc.has_dirty_layout())
@@ -4769,11 +5297,25 @@ impl BrowserView {
     }
 
     pub(crate) fn handle_mouse_move_with_cursor(&mut self, x: f32, y: f32) -> (bool, CSSCursor) {
-        let mut cursor = None;
-        let changed = self.handle_mouse_move_inner(x, y, Some(&mut cursor));
+        let (changed, cursor, _) = self.handle_mouse_move_with_cursor_image(x, y, None);
+        (changed, cursor)
+    }
+
+    /// `handle_mouse_move_with_cursor`, plus the cursor image for
+    /// `image_dpr` (`cursor_image_for_sample`) from the same hit test.
+    pub(crate) fn handle_mouse_move_with_cursor_image(&mut self, x: f32, y: f32, image_dpr: Option<f32>)
+        -> (bool, CSSCursor, Option<CursorImage>) {
+        let mut sample = CursorSample { keyword: None, image_dpr, image: None };
+        let changed = self.handle_mouse_move_inner(x, y, Some(&mut sample));
         // In particular, release a shared document's non-reentrant write guard
         // in the inner call before cursor_at acquires its read guard.
-        (changed, cursor.unwrap_or_else(|| self.cursor_at(x, y)))
+        match sample.keyword {
+            Some(keyword) => (changed, keyword, sample.image),
+            None => {
+                let (keyword, image) = self.cursor_and_image_at(x, y, image_dpr);
+                (changed, keyword, image)
+            }
+        }
     }
 
     fn pointer_cursor_shareable(doc: &Document) -> bool {
@@ -4796,8 +5338,15 @@ impl BrowserView {
             && !doc.needs_animation_frame && doc.animation_overrides.is_empty()
     }
 
+    fn hover_has_effective_svg_classes(&self) -> bool {
+        self.stream_frame.as_ref().map_or_else(
+            || self.renderer.has_effective_svg_classes(),
+            |frame| frame.engine.has_effective_svg_classes(),
+        )
+    }
+
     fn handle_mouse_move_inner(
-        &mut self, x: f32, y: f32, mut cursor: Option<&mut Option<CSSCursor>>,
+        &mut self, x: f32, y: f32, mut cursor: Option<&mut CursorSample>,
     ) -> bool {
         let _profile = crate::profile::span(crate::profile::Phase::InputMouseMove);
         if self.stream_content_uncommitted() {
@@ -4815,7 +5364,7 @@ impl BrowserView {
             && self.native_selection_drag.is_none() && !self.visual_zoom.is_active()
             && x.is_finite() && y.is_finite();
         let sampled_hit = (!self.embedded_views.is_empty()).then(|| {
-            self.active_doc().and_then(|doc| doc.element_from_point(x, y)).unwrap_or(0)
+            self.active_doc().and_then(|doc| doc.viewport_pointer_hit(x, y)).unwrap_or(0)
         });
         let embedded = sampled_hit.and_then(|id| self.embedded_at_target(x, y, id));
         let mut boundary_changed = false;
@@ -4843,16 +5392,19 @@ impl BrowserView {
         }
         let width = self.width;
         let height = self.height;
+        let effective_svg_classes = self.hover_has_effective_svg_classes();
         let (mut redraw, needs_style) = {
             let Some(mut doc) = self.active_doc_mut() else {
                 return false;
             };
-            let old_scroll_y = doc.scroll_y;
+            let old_scroll = (doc.scroll_x, doc.scroll_y);
             let inner_drag = doc.scrollbar_drag.as_ref().is_some_and(|drag| {
-                !matches!(drag.kind, crate::types::ScrollbarDragKind::Viewport)
+                !matches!(drag.kind, crate::types::ScrollbarDragKind::Viewport
+                    | crate::types::ScrollbarDragKind::ViewportHorizontal)
             });
             if doc.process_scrollbar_event(HtmlEventType::MouseMove, x, y, width, height) {
-                let scrolled = inner_drag || (doc.scroll_y - old_scroll_y).abs() >= 0.5;
+                let scrolled = inner_drag || (doc.scroll_x - old_scroll.0).abs() >= 0.5
+                    || (doc.scroll_y - old_scroll.1).abs() >= 0.5;
                 drop(doc);
                 if inner_drag {
                     self.renderer.invalidate_scroll_display_list();
@@ -4882,13 +5434,13 @@ impl BrowserView {
                 None => doc.process_pointer_motion(doc_pt),
             };
             let needs_style = doc.hover_changed
-                && crate::css::hover_change_requires_style(
+                && (effective_svg_classes || crate::css::hover_change_requires_style(
                     &doc.root,
                     &doc.stylesheet,
                     doc.prev_hovered_box,
                     doc.hovered_box,
                     &doc.hover_sensitive_nodes,
-                );
+                ));
             if !needs_style && doc.hover_changed {
                 doc.hover_changed = false;
                 doc.prev_hovered_box = doc.hovered_box;
@@ -4900,7 +5452,9 @@ impl BrowserView {
                 && let Some(output) = cursor.as_deref_mut()
             {
                 let _profile = crate::profile::span(crate::profile::Phase::InputCursor);
-                *output = Some(Self::cursor_for_sample(&doc, shared_hit.flatten(), x, y));
+                let hit = shared_hit.flatten();
+                output.keyword = Some(Self::cursor_for_sample(&doc, hit, x, y));
+                output.image = output.image_dpr.and_then(|dpr| Self::cursor_image_for_sample(&doc, hit, x, y, dpr));
             }
             (redraw, needs_style)
         };
@@ -4936,9 +5490,11 @@ impl BrowserView {
             child.dirty |= left;
             changed |= left;
         }
+        let effective_svg_classes = self.hover_has_effective_svg_classes();
         if let Some(mut doc) = self.active_doc_mut() {
             changed |= doc.leave_pointer();
             if doc.hover_changed
+                && !effective_svg_classes
                 && !crate::css::hover_change_requires_style(
                     &doc.root,
                     &doc.stylesheet,
@@ -4964,6 +5520,12 @@ impl BrowserView {
         self.handle_mouse_button_with_modifiers(kind, x, y, button, false, false, false, false)
     }
 
+    /// Take the default menu request after page listeners have had a chance to cancel it.
+    /// No native menu or inspector is opened by BrowserView itself.
+    pub fn take_context_menu_request(&mut self) -> Option<ContextMenuRequest> {
+        self.context_menu_request.take()
+    }
+
     pub fn handle_mouse_button_with_modifiers(
         &mut self,
         kind: HtmlEventType,
@@ -4975,6 +5537,8 @@ impl BrowserView {
         alt: bool,
         meta: bool,
     ) -> bool {
+        self.context_menu_request = None;
+        let client_point = (x, y);
         let (x, y) = self.visual_zoom.point((x, y));
         self.pointer_position = (x, y);
         if self.stream_content_uncommitted() {
@@ -4987,6 +5551,9 @@ impl BrowserView {
                 kind, local_x, local_y, button, ctrl, shift, alt, meta,
             );
             child.dirty |= changed;
+            self.context_menu_request = child.view.take_context_menu_request().map(|_| ContextMenuRequest {
+                target: id, x: client_point.0, y: client_point.1,
+            });
             if changed { self.request_visible_input_presentation(); }
             return changed;
         }
@@ -4997,7 +5564,7 @@ impl BrowserView {
         let Some(mut doc) = self.active_doc_mut() else {
             return false;
         };
-        let old_scroll_y = doc.scroll_y;
+        let old_scroll = (doc.scroll_x, doc.scroll_y);
         let selection_release = matches!(kind, HtmlEventType::MouseUp)
             && doc.editor.mouse_down
             && doc.editor.has_selection();
@@ -5012,13 +5579,16 @@ impl BrowserView {
         let inner_drag = doc
             .scrollbar_drag
             .as_ref()
-            .is_some_and(|drag| !matches!(drag.kind, crate::types::ScrollbarDragKind::Viewport));
-        if doc.process_scrollbar_event(kind, x, y, width, height) {
+            .is_some_and(|drag| !matches!(drag.kind, crate::types::ScrollbarDragKind::Viewport
+                    | crate::types::ScrollbarDragKind::ViewportHorizontal));
+        if button == 0 && doc.process_scrollbar_event(kind, x, y, width, height) {
             let inner_drag = inner_drag
                 || doc.scrollbar_drag.as_ref().is_some_and(|drag| {
-                    !matches!(drag.kind, crate::types::ScrollbarDragKind::Viewport)
+                    !matches!(drag.kind, crate::types::ScrollbarDragKind::Viewport
+                    | crate::types::ScrollbarDragKind::ViewportHorizontal)
                 });
-            let scrolled = inner_drag || (doc.scroll_y - old_scroll_y).abs() >= 0.5;
+            let scrolled = inner_drag || (doc.scroll_x - old_scroll.0).abs() >= 0.5
+                || (doc.scroll_y - old_scroll.1).abs() >= 0.5;
             drop(doc);
             if inner_drag {
                 self.renderer.invalidate_scroll_display_list();
@@ -5034,35 +5604,44 @@ impl BrowserView {
         }
         let doc_pt = (x + doc.scroll_x, y + doc.scroll_y);
         let popup_input = doc.open_select != 0 || doc.open_picker != 0;
-        let mut changed =
-            doc.process_mouse_event_with_modifiers(kind, doc_pt, button, ctrl, shift, alt, meta);
-        let pointer_kind = match kind {
-            HtmlEventType::MouseDown => Some(HtmlEventType::PointerDown),
-            HtmlEventType::MouseUp => Some(HtmlEventType::PointerUp),
-            _ => None,
+        let captured_up = if kind == HtmlEventType::MouseUp && !popup_input {
+            doc.begin_captured_pointer_up(doc_pt, button, ctrl, shift, alt, meta)
+        } else {
+            None
         };
-        if let Some(pointer_kind) = pointer_kind
-            && !popup_input
-        {
-            changed |= doc.process_mouse_event_with_modifiers(
-                pointer_kind,
-                doc_pt,
-                button,
-                ctrl,
-                shift,
-                alt,
-                meta,
-            );
-        }
-        if !popup_input && button == 2 && matches!(kind, HtmlEventType::MouseUp) {
-            changed |= doc.process_mouse_event(HtmlEventType::ContextMenu, doc_pt, button);
-        }
+        let mut changed = if let Some(pointer_changed) = captured_up {
+            pointer_changed | doc.complete_captured_pointer_up(ctrl, shift, alt, meta)
+        } else {
+            let mut changed =
+                doc.process_mouse_event_with_modifiers(kind, doc_pt, button, ctrl, shift, alt, meta);
+            let pointer_kind = match kind {
+                HtmlEventType::MouseDown => Some(HtmlEventType::PointerDown),
+                HtmlEventType::MouseUp => Some(HtmlEventType::PointerUp),
+                _ => None,
+            };
+            if let Some(pointer_kind) = pointer_kind
+                && !popup_input
+            {
+                changed |= doc.process_mouse_event_with_modifiers(
+                    pointer_kind, doc_pt, button, ctrl, shift, alt, meta,
+                );
+            }
+            changed
+        };
+        let context_menu = if !popup_input && button == 2 && matches!(kind, HtmlEventType::MouseUp) {
+            let (redraw, event) = doc.process_context_menu(doc_pt, ctrl, shift, alt, meta);
+            changed |= redraw;
+            (!event.default_prevented && event.target != 0).then_some(ContextMenuRequest {
+                target: event.target, x: client_point.0, y: client_point.1,
+            })
+        } else { None };
         let activation = if matches!(kind, HtmlEventType::MouseUp) {
             doc.pointer_activation_target.take()
         } else {
             None
         };
         drop(doc);
+        self.context_menu_request = context_menu;
         let mut next_drag = None;
         if !popup_input
             && button == 0
@@ -5113,7 +5692,26 @@ impl BrowserView {
             return false;
         }
         let pointer = self.pointer_position;
-        if let Some((id, _, _)) = self.embedded_at(pointer.0, pointer.1) {
+        let now = Instant::now();
+        // One hit per transaction: the latched target also routes the wheel
+        // into an embedded view.
+        let previous = self.wheel_transaction.take();
+        let target = {
+            let Some(doc) = self.active_doc() else {
+                return false;
+            };
+            match previous {
+                Some(transaction) if transaction.client == pointer && now < transaction.expires
+                    && transaction.target.is_none_or(|id| doc.get_node(id).is_some()) => transaction.target,
+                _ => doc.pointer_hit((pointer.0 + doc.scroll_x, pointer.1 + doc.scroll_y), 0),
+            }
+        };
+        let transaction = WheelTransaction {
+            target, client: pointer,
+            expires: now + WHEEL_TRANSACTION_TIMEOUT,
+        };
+        self.wheel_transaction = Some(transaction);
+        if let Some((id, _, _)) = target.and_then(|id| self.embedded_at_target(pointer.0, pointer.1, id)) {
             let child = self.embedded_views.get_mut(&id).unwrap();
             if child.view.handle_wheel(dx, dy) {
                 child.dirty = true;
@@ -5124,7 +5722,6 @@ impl BrowserView {
             return false;
         };
         let doc_point = (pointer.0 + doc.scroll_x, pointer.1 + doc.scroll_y);
-        let target = doc.pointer_hit(doc_point, 0);
         let mut wheel = crate::dom::HtmlEvent::new(HtmlEventType::Wheel);
         wheel.client_pos = pointer;
         wheel.doc_pos = doc_point;
@@ -5194,11 +5791,11 @@ impl BrowserView {
         let max_y = (doc.cached_scroll_height() - height).max(0.0);
         crate::types::abort_smooth_scroll_for(&mut doc.smooth_scrolls, 0);
         let old = (doc.scroll_x, doc.scroll_y);
-        doc.scroll_x = x.max(0.0);
+        doc.scroll_x = doc.clamp_viewport_x_to_origin(x);
         doc.scroll_y = y.clamp(0.0, max_y);
         let changed = (doc.scroll_y - old.1).abs() >= 0.5 || (doc.scroll_x - old.0).abs() >= 0.5;
         if changed {
-            doc.queue_scroll_event(0);
+            doc.queue_completed_scroll(0);
         }
         drop(doc);
         if changed {
@@ -5440,9 +6037,16 @@ impl BrowserView {
     }
 
     pub fn cursor_at(&self, x: f32, y: f32) -> CSSCursor {
+        self.cursor_and_image_at(x, y, None).0
+    }
+
+    /// The cursor keyword under (`x`, `y`) and, when `image_dpr` is given,
+    /// the cursor image that replaces it (`cursor_image_for_sample`), from
+    /// one hit test.
+    pub fn cursor_and_image_at(&self, x: f32, y: f32, image_dpr: Option<f32>) -> (CSSCursor, Option<CursorImage>) {
         let _profile = crate::profile::span(crate::profile::Phase::InputCursor);
         if self.stream_content_uncommitted() {
-            return CSSCursor::Auto;
+            return (CSSCursor::Auto, None);
         }
         if let Some(doc) = self.active_doc() {
             let target = doc.pointer_hit((x + doc.scroll_x, y + doc.scroll_y), 0);
@@ -5451,11 +6055,37 @@ impl BrowserView {
                     self.embedded_at_target_in_document(&doc, x, y, target))
             {
                 drop(doc);
-                return self.embedded_views[&id].view.cursor_at(local_x, local_y);
+                return self.embedded_views[&id].view.cursor_and_image_at(local_x, local_y, image_dpr);
             }
-            return Self::cursor_for_sample(&doc, target, x, y);
+            let image = image_dpr.and_then(|dpr| Self::cursor_image_for_sample(&doc, target, x, y, dpr));
+            return (Self::cursor_for_sample(&doc, target, x, y), image);
         }
-        CSSCursor::Auto
+        (CSSCursor::Auto, None)
+    }
+
+    /// css-ui-4 §6.1: the first loadable `cursor` image of the hit `target`
+    /// for `device_pixel_ratio`, or `None` to use the keyword (the list's
+    /// fallback, also used while a resize grip is active). `image-set()`
+    /// picks its option by the device pixel ratio (css-images-4 §4.2) and the
+    /// hotspot is in the bitmap's pixels
+    /// (`CursorImageCandidate::hotspot_in_pixels`). Data URLs and local
+    /// files decode here; remote images are read from the decoded-image
+    /// cache, which `push_cursor_images` warms. Elements with a keyword
+    /// cursor pay one rare-field test.
+    fn cursor_image_for_sample(doc: &Document, target: Option<u32>, x: f32, y: f32,
+        device_pixel_ratio: f32) -> Option<CursorImage> {
+        let node = doc.get_box_by_id(target?)?;
+        let images = node.style.rare().cursor_images.as_deref()?;
+        if doc.resize_drag.is_some() || doc.resize_grip_for_target(target?, x, y).is_some() {
+            return None;
+        }
+        crate::css::property_defs::cursor_image_candidates(images, device_pixel_ratio).into_iter()
+            .find_map(|candidate| {
+                let (rgba, width, height) = crate::images::load_paint_image_cached(&candidate.url, &doc.base_url)
+                    .filter(|(_, width, height)| *width > 0 && *height > 0)?;
+                let hotspot = candidate.hotspot_in_pixels(width, height);
+                Some(CursorImage { rgba, width, height, hotspot, resolution: candidate.resolution })
+            })
     }
 
     fn cursor_for_sample(doc: &Document, target: Option<u32>, x: f32, y: f32) -> CSSCursor {
@@ -5476,7 +6106,7 @@ impl BrowserView {
             };
         }
         target.and_then(|target| doc.get_box_by_id(target))
-            .map(|node| node.style.cursor).unwrap_or(CSSCursor::Auto)
+            .map(|node| node.style.text.cursor).unwrap_or(CSSCursor::Auto)
     }
 
     fn handle_activation_target(&mut self, target_id: u32, point: Option<(f32, f32)>) {
@@ -5566,7 +6196,7 @@ impl BrowserView {
                     let Some(form_id) = form_owner_id(&doc.root, control_id) else {
                         return;
                     };
-                    if !validate_user_form_submission(&mut doc, form_id, control_id) {
+                    if !doc.validate_user_form_submission(form_id, control_id) {
                         *pending_navigate.lock().unwrap() = None;
                         drop(doc);
                         self.queue_interaction_layout();
@@ -5684,7 +6314,7 @@ impl BrowserView {
                     return true;
                 }
             }
-            if !validate_user_form_submission(&mut doc, form_id, submitter.unwrap_or(0)) {
+            if !doc.validate_user_form_submission(form_id, submitter.unwrap_or(0)) {
                 *pending_navigate.lock().unwrap() = None;
                 drop(doc);
                 self.queue_interaction_layout();
@@ -5764,24 +6394,6 @@ fn form_navigation_target(doc: &Document, form_id: u32, submitter: u32) -> Strin
         }
     });
     target.unwrap_or_default()
-}
-
-fn validate_user_form_submission(doc: &mut Document, form_id: u32, submitter: u32) -> bool {
-    let skip = doc
-        .get_box_by_id(form_id)
-        .is_some_and(|form| form.attributes.contains_key("novalidate"))
-        || doc.get_box_by_id(submitter).is_some_and(|control| {
-            let is_submitter = control.tag == "button"
-                || control.tag == "input"
-                    && control.attributes.get("type").is_some_and(|kind| {
-                        matches!(
-                            kind.trim().to_ascii_lowercase().as_str(),
-                            "submit" | "image"
-                        )
-                    });
-            is_submitter && control.attributes.contains_key("formnovalidate")
-        });
-    skip || doc.report_validity(form_id)
 }
 
 pub(crate) fn ensure_cookie_jar(options: &mut PageLoadOptions) {
@@ -5880,6 +6492,185 @@ fn blit_viewport_from_backing(
         let src_off = (src_start_y + row) * backing_stride + src_x * 4;
         let dst_off = (dst_start_y + row) * target_stride + dst_x * 4;
         dst[dst_off..dst_off + bytes].copy_from_slice(&src[src_off..src_off + bytes]);
+    }
+}
+
+#[cfg(test)]
+mod idle_flow_collection_tests {
+    use super::*;
+
+    fn settled_stream() -> BrowserView {
+        let mut view = BrowserView::new(480.0, 320.0, PageLoadOptions::default());
+        let base = "https://example.test/";
+        view.stream_frame = Some(EngineFrame::empty(480.0, 320.0));
+        view.stream_frame.as_mut().unwrap().start_streaming(base);
+        view.feed_streaming_chunk(base,
+            "<!doctype html><body><div id=content style='height:2000px'>Ready</div>");
+        view.stream_frame.as_mut().unwrap().finish_loading();
+        assert!(view.update_streamed_frame_before_paint());
+        assert_eq!(view.stream_idle_state(), (false, false));
+        view
+    }
+
+    fn stale_flows() -> [ControlFlow; 2] {
+        [ControlFlow::Poll, ControlFlow::WaitUntil(Instant::now() - Duration::from_secs(1))]
+    }
+
+    #[test]
+    fn collect_idle_flow_no_document_clears_inherited_poll_and_deadline() {
+        let mut view = BrowserView::new(480.0, 320.0, PageLoadOptions::default());
+        assert!(view.doc.is_none() && view.stream_frame.is_none());
+        for mut flow in stale_flows() {
+            assert!(!view.collect_idle_flow(&mut flow));
+            assert_eq!(flow, ControlFlow::Wait);
+            assert!(view.doc.is_none() && view.stream_frame.is_none());
+            assert!(view.visible_input_presentation.is_none());
+        }
+    }
+
+    #[test]
+    fn collect_idle_flow_quiet_stream_clears_stale_flow_without_frame_work() {
+        let mut view = settled_stream();
+        let updated = Instant::now() - Duration::from_secs(1);
+        view.last_stream_frame_update = Some(updated);
+        let generation = view.stream_frame.as_ref().unwrap().doc.layout_generation;
+        for mut flow in stale_flows() {
+            assert!(!view.collect_idle_flow(&mut flow));
+            assert_eq!(flow, ControlFlow::Wait);
+            assert_eq!(view.next_frame_deadline, None);
+            assert_eq!(view.last_stream_frame_update, Some(updated));
+            let frame = view.stream_frame.as_ref().unwrap();
+            assert_eq!(frame.doc.layout_generation, generation);
+            assert!(!frame.doc.style_dirty && !frame.doc.has_dirty_layout());
+            assert!(!view.stream_update_pending());
+            assert_eq!(view.stream_idle_state(), (false, false));
+        }
+    }
+
+    #[test]
+    fn collect_idle_flow_stream_resources_keep_existing_cadence_and_pending_work() {
+        for mut flow in stale_flows() {
+            let mut view = settled_stream();
+            let (_sender, receiver) = mpsc::channel();
+            view.stream_frame.as_mut().unwrap().doc.pending_stylesheets = Some(receiver);
+            view.last_stream_frame_update = Some(Instant::now() + Duration::from_secs(60));
+            let generation = view.stream_frame.as_ref().unwrap().doc.layout_generation;
+            assert_eq!(view.stream_frame_interval(), ANIMATION_FRAME_INTERVAL);
+            let before = Instant::now();
+            assert!(!view.collect_idle_flow(&mut flow));
+            let after = Instant::now();
+            let ControlFlow::WaitUntil(deadline) = flow else {
+                panic!("pending resources must select a timer, got {flow:?}");
+            };
+            assert!(deadline >= before + ANIMATION_FRAME_INTERVAL);
+            assert!(deadline <= after + ANIMATION_FRAME_INTERVAL);
+            assert_eq!(view.next_frame_deadline, Some(deadline));
+            assert_eq!(view.stream_idle_state(), (true, false));
+            let frame = view.stream_frame.as_ref().unwrap();
+            assert!(frame.doc.pending_stylesheets.is_some());
+            assert_eq!(frame.doc.layout_generation, generation);
+            assert!(!frame.doc.style_dirty && !frame.doc.has_dirty_layout());
+            assert!(!view.stream_needs_layout);
+
+            view.stream_frame.as_mut().unwrap().doc.pending_stylesheets = None;
+            assert!(!view.collect_idle_flow(&mut flow));
+            assert_eq!(flow, ControlFlow::Wait, "completed work must clear the timer");
+            assert_eq!(view.next_frame_deadline, None);
+        }
+    }
+
+    #[test]
+    fn collect_idle_flow_scroll_keeps_one_ms_deadline_and_defers_resources() {
+        let mut view = settled_stream();
+        assert!(view.handle_wheel(0.0, 80.0));
+        assert!(view.scroll_priority_frame && view.scroll_presentation_pending());
+        let (_sender, receiver) = mpsc::channel();
+        view.stream_frame.as_mut().unwrap().doc.pending_stylesheets = Some(receiver);
+        let generation = view.stream_frame.as_ref().unwrap().doc.layout_generation;
+        let scroll_y = view.scroll_y();
+        view.next_frame_deadline = Some(Instant::now() + Duration::from_secs(60));
+        let mut flow = ControlFlow::Poll;
+        let before = Instant::now();
+        assert!(view.collect_idle_flow(&mut flow));
+        let after = Instant::now();
+        let ControlFlow::WaitUntil(deadline) = flow else {
+            panic!("pending scroll must select a timer, got {flow:?}");
+        };
+        assert!(deadline >= before + Duration::from_millis(1));
+        assert!(deadline <= after + Duration::from_millis(1));
+        assert_eq!(view.next_frame_deadline, None);
+        assert!(view.scroll_priority_frame && view.scroll_presentation_pending());
+        assert_eq!(view.scroll_y(), scroll_y);
+        let frame = view.stream_frame.as_ref().unwrap();
+        assert!(frame.doc.pending_stylesheets.is_some());
+        assert_eq!(frame.doc.layout_generation, generation);
+    }
+
+    #[test]
+    fn collect_idle_flow_visible_input_preserves_exact_deadline_and_paint_ack() {
+        let mut view = BrowserView::new(480.0, 320.0, PageLoadOptions::default());
+        let pending = VisibleInputPresentation {
+            serial: 7, deadline: Instant::now() + Duration::from_secs(60),
+        };
+        view.visible_input_presentation = Some(pending);
+        for mut flow in stale_flows() {
+            assert!(view.collect_idle_flow(&mut flow));
+            assert_eq!(flow, ControlFlow::WaitUntil(pending.deadline));
+            assert_eq!(view.visible_input_presentation.unwrap().serial, pending.serial);
+            assert_eq!(view.visible_input_presentation.unwrap().deadline, pending.deadline);
+            assert_eq!(view.visible_input_painted, None);
+        }
+        view.visible_input_painted = Some(pending.serial);
+        let mut flow = ControlFlow::Poll;
+        assert!(!view.collect_idle_flow(&mut flow));
+        assert_eq!(flow, ControlFlow::WaitUntil(pending.deadline));
+        assert!(view.acknowledge_visible_input_presentation(pending.serial));
+        assert!(view.visible_input_presentation.is_none());
+        assert!(!view.collect_idle_flow(&mut flow));
+        assert_eq!(flow, ControlFlow::Wait);
+    }
+
+    #[test]
+    fn collect_idle_flow_processes_dirty_frames_like_headless_idle() {
+        for layout_dirty in [false, true] {
+            let mut collected = settled_stream();
+            let mut headless = settled_stream();
+            let mut generations = Vec::new();
+            for view in [&mut collected, &mut headless] {
+                view.last_stream_frame_update = Some(Instant::now() - Duration::from_secs(1));
+                let frame = view.stream_frame.as_mut().unwrap();
+                generations.push(frame.doc.layout_generation);
+                if layout_dirty {
+                    let id = frame.doc.get_element_by_id("content").unwrap();
+                    frame.doc.find_webcore_for_layout_mut(id).unwrap().layout.layout_dirty = true;
+                } else {
+                    frame.doc.style_dirty = true;
+                }
+                assert!(view.stream_update_pending());
+            }
+            let mut flow = ControlFlow::Poll;
+            let changed = collected.collect_idle_flow(&mut flow);
+            assert!(changed, "dirty work must still produce a redraw");
+            assert_eq!(changed, headless.drive_idle_for_test());
+            for (view, generation) in [&collected, &headless].into_iter().zip(generations) {
+                let frame = view.stream_frame.as_ref().unwrap();
+                assert!(!frame.doc.style_dirty && !frame.doc.has_dirty_layout());
+                assert!(frame.doc.layout_generation > generation);
+                assert!(!view.stream_update_pending());
+            }
+            assert_eq!(collected.stream_idle_state(), headless.stream_idle_state());
+        }
+    }
+
+    #[test]
+    fn renderer_collect_absent_document_clears_stale_flow_without_cache_changes() {
+        let mut renderer = Renderer::new();
+        let cache = renderer.display_list_cache_state();
+        for mut flow in stale_flows() {
+            assert!(!renderer.collect_document_idle_flow(&mut flow, None, 480.0, 320.0));
+            assert_eq!(flow, ControlFlow::Wait);
+            assert_eq!(renderer.display_list_cache_state(), cache);
+        }
     }
 }
 
@@ -6623,7 +7414,7 @@ mod tests {
             same_turn_finish(&mut view);
             let doc = &view.stream_frame.as_ref().unwrap().doc;
             let tail = doc.get_element_by_id("css-tail").unwrap();
-            assert_eq!(doc.get_node(tail).unwrap().style.color, crate::types::Color::rgb(35, 122, 69));
+            assert_eq!(doc.get_node(tail).unwrap().style.text.color, crate::types::Color::rgb(35, 122, 69));
             assert!(doc.get_node(image).unwrap().image_data.is_some());
             assert!(view.last_stream_frame_update.is_some());
             let mut pixels = Pixmap::new(320, 200).unwrap();
@@ -6672,7 +7463,7 @@ mod tests {
             block.node_id = 8;
             block.cascade_dirty = false;
             block.text = "Canonical block after inline text".into();
-            Arc::make_mut(&mut block.style).display = crate::types::Display::Block;
+            Arc::make_mut(&mut block.style).box_.display = crate::types::Display::Block;
             frame.doc.root.children[0].children[0].children.push(block);
             frame.doc.rebuild_node_index();
         }
@@ -6724,6 +7515,16 @@ mod tests {
                     view.set_retained_pictures_native(false);
                     view.paint_into(&mut actual, 0, 0, scale);
                     assert!(view.checkpoint_paint.is_some(), "{display:?} mixed={mixed} DPR={scale} scroll={scroll}");
+                    // The full render paints the root viewport scrollbar after its list;
+                    // a paused-tail frame shows the extent its admitted checkpoint
+                    // published, not the not-yet-laid-out full height.
+                    let published = view.stream_frame.as_ref().unwrap().visible_geometry_checkpoint()
+                        .expect("admitted checkpoint").1.scroll_height;
+                    assert!(published > 50.0 && published <= full.cached_scroll_height(),
+                        "published prefix extent {published} overflows the viewport within the full height");
+                    let (logical_w, logical_h) = (expected.width() as f32 / scale, expected.height() as f32 / scale);
+                    crate::renderer::paint_root_viewport_scrollbar(&mut expected, scale, logical_w, logical_h, 50.0,
+                        published, scroll, &full.root.style, full.viewport_y_scroll_locked());
                     assert_eq!(actual.data(), expected.data(), "{display:?} mixed={mixed} DPR={scale} scroll={scroll}");
                     let cached = view.checkpoint_paint.as_ref().unwrap().backing.data().as_ptr();
                     assert_eq!(view.checkpoint_recordings, 1);
@@ -6754,6 +7555,36 @@ mod tests {
                     assert_eq!(view.stream_frame.as_ref().unwrap().doc.layout_generation, generation + 1);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn browser_view_visible_checkpoint_paints_after_prior_body_publication() {
+        for scale in [1.0, 2.0] {
+            let (mut view, release) = paused_browser_checkpoint(
+                crate::types::Display::Block, false, scale, 0.0);
+            let mut expected = Pixmap::new((100.0 * scale) as u32, (50.0 * scale) as u32).unwrap();
+            view.paint_into(&mut expected, 0, 0, scale);
+            assert!(view.checkpoint_paint.is_some());
+            let generation = view.stream_frame.as_ref().unwrap().doc.layout_generation;
+            let recordings = view.checkpoint_recordings;
+            // Exercise the presentation gate independently of job admission:
+            // settled resize has an old body publication while its tail runs.
+            crate::frame::tests::mark_browser_checkpoint_previously_published(
+                view.stream_frame.as_mut().unwrap());
+            view.stream_layout_committed = true;
+            view.stream_needs_layout = false;
+            view.scroll_priority_frame = true;
+            assert!(!view.stream_content_uncommitted());
+            let mut actual = Pixmap::new(expected.width(), expected.height()).unwrap();
+            view.paint_into(&mut actual, 0, 0, scale);
+            assert_eq!(actual.data(), expected.data());
+            assert!(view.checkpoint_paint.is_some());
+            assert_eq!(view.checkpoint_recordings, recordings);
+            let frame = view.stream_frame.as_ref().unwrap();
+            assert_eq!(frame.doc.layout_generation, generation);
+            assert_eq!(frame.engine.layout_call_count(), 0);
+            release();
         }
     }
 
@@ -6802,7 +7633,7 @@ mod tests {
             let frame = view.stream_frame.as_mut().unwrap();
             match change {
                 0 => frame.doc.root.children[0].children[2].text.push_str(" changed"),
-                1 => Arc::make_mut(&mut frame.doc.root.children[0].children[0].style).color = crate::Color::rgb(1, 2, 3),
+                1 => Arc::make_mut(&mut frame.doc.root.children[0].children[0].style).text.color = crate::Color::rgb(1, 2, 3),
                 2 => frame.doc.root.children[0].children[0].image_data = Some(Arc::new(vec![0; 4])),
                 3 => frame.doc.scroll_y = 1.0,
                 4 => { view.width += 1.0; frame.set_viewport(view.width, view.height); }
@@ -7017,6 +7848,63 @@ mod tests {
     }
 
     #[test]
+    fn inspector_deferred_open_and_resize_share_one_layout() {
+        let mut view = BrowserView::new(800.0, 600.0, PageLoadOptions::default());
+        view.attach_document(crate::browser::BrowserDocument::new(crate::parse_html(
+            "<style>#target{color:red}</style><div id=target>Target</div>")));
+        let generation = view.document().unwrap().layout_generation;
+        assert!(view.set_inspect_mode_deferred(true));
+        view.resize_deferred(520.0, 600.0);
+        assert_eq!(view.document().unwrap().layout_generation, generation);
+        assert!(view.interaction_layout_pending);
+        view.layout_active();
+        let doc = view.document().unwrap();
+        assert!(doc.layout_generation > generation);
+        assert!(!doc.get_node(doc.get_element_by_id("target").unwrap()).unwrap().matched_rules.is_empty());
+    }
+
+    #[test]
+    fn inspector_edits_use_cssom_validation_and_invalidation() {
+        let mut view = BrowserView::new(800.0, 600.0, PageLoadOptions::default());
+        view.attach_document(crate::browser::BrowserDocument::new(crate::parse_html(
+            "<style>#target{width:40px;height:20px}</style><div id=target>Target</div>")));
+        view.layout_active();
+        let target = view.document().unwrap().get_element_by_id("target").unwrap();
+        assert!(view.edit_inspected_node(target, "width", "120px !important", false, false).is_ok());
+        assert!(view.interaction_layout_pending);
+        view.layout_active();
+        assert_eq!(view.document().unwrap().get_node(target).unwrap().layout.content_rect.w, 120.0);
+        assert!(view.edit_inspected_node(target, "width", "not-a-width", false, false).is_err());
+        assert_eq!(view.document().unwrap().get_node(target).unwrap().layout.content_rect.w, 120.0);
+        assert!(view.edit_inspected_node(target, "width", "", false, true).is_ok());
+        view.layout_active();
+        assert_eq!(view.document().unwrap().get_node(target).unwrap().layout.content_rect.w, 40.0);
+        assert!(view.edit_inspected_node(target, "data-example", "updated", true, false).is_ok());
+        assert_eq!(view.document().unwrap().get_attribute(target, "data-example").as_deref(), Some("updated"));
+        assert!(view.edit_inspected_node(target, "data-example", "", true, true).is_ok());
+        assert!(view.document().unwrap().get_attribute(target, "data-example").is_none());
+    }
+
+    #[test]
+    fn inspector_picker_uses_scrolled_transformed_geometry_without_page_input() {
+        let mut view = BrowserView::new(800.0, 600.0, PageLoadOptions::default());
+        view.attach_document(crate::browser::BrowserDocument::new(crate::parse_html(
+            "<style>body{height:2000px}#target{position:absolute;left:40px;top:140px;width:80px;height:30px;transform:translate(20px,10px)}</style><button id=target>Text</button>")));
+        view.layout_active();
+        let target = view.document().unwrap().get_element_by_id("target").unwrap();
+        view.document_mut().unwrap().scroll_y = 80.0;
+        let rect = view.document().unwrap().get_bounding_client_rect(target).unwrap();
+        let point = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+        let generation = view.document().unwrap().layout_generation;
+        assert_eq!(view.inspector_node_at(point.0, point.1), Some(target));
+        assert_eq!(view.document().unwrap().focused_box, 0);
+        assert_eq!(view.document().unwrap().active_box, 0);
+        assert_eq!(view.document().unwrap().layout_generation, generation);
+        view.set_visual_zoom(2.0, Some((0.0, 0.0)));
+        assert_eq!(view.inspector_node_at(point.0 * 2.0, point.1 * 2.0), Some(target));
+    }
+
+    #[test]
     fn fractional_viewport_resize_updates_media_in_both_document_modes() {
         let html = "<style>body{margin:0}#marker{width:10px;height:10px}@media(min-width:768.25px){#marker{width:20px}}@media(min-height:300.25px){#marker{height:30px}}</style><div id=marker></div>";
         for streamed in [false, true] {
@@ -7070,7 +7958,7 @@ mod tests {
                 assert!((marker.layout.content_rect.h - height).abs() < 0.001);
                 let expected = if height <= 300.125 { crate::Color::rgb(255, 0, 0) }
                     else { crate::Color::rgb(0, 0, 255) };
-                assert_eq!(marker.style.background_color, expected, "streamed={streamed}, height={height}");
+                assert_eq!(marker.style.background.background_color, expected, "streamed={streamed}, height={height}");
             }
         }
     }
@@ -7360,7 +8248,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/canvas", listener.local_addr().unwrap());
         let (release_tx, release_rx) = mpsc::channel();
-        let prefix = "<!doctype html><html><head><title>Canvas ready</title><style>:root{--canvas:#123}html{background:var(--canvas)}head{display:block;color:red}</style>Hidden head text";
+        let prefix = "<!doctype html><html><head><title>Canvas ready</title><style>:root{--canvas:#123}html{background:var(--canvas)}head{display:block;color:red}</style><!--Hidden head text-->";
         let tail = "</head><body><p id=body>Body ready</p></body></html>";
         let server = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
@@ -7457,7 +8345,7 @@ mod tests {
             let doc = view.active_doc().unwrap();
             assert_eq!(doc.title, "Early");
             let body = doc.query_selector("body").unwrap();
-            assert_eq!(doc.get_node(body).unwrap().style.background_color, crate::Color::rgb(17, 34, 51));
+            assert_eq!(doc.get_node(body).unwrap().style.background.background_color, crate::Color::rgb(17, 34, 51));
             let early = doc.get_node(doc.get_element_by_id("early").unwrap()).unwrap();
             assert_eq!(crate::dom::get_text_content(early), "Useful body");
             assert!(early.layout.border_rect.h > 0.0);
@@ -7679,6 +8567,568 @@ mod tests {
             node.layout
         );
         assert_eq!(doc.scroll_y, 0.0);
+    }
+
+    #[test]
+    fn native_vertical_control_pointer_uses_painted_line_and_column() {
+        let font = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("data/wpt/wpt/fonts/Ahem.ttf");
+        if !font.is_file() {
+            eprintln!("WPT Ahem fixture unavailable");
+            return;
+        }
+
+        let controls = [
+            ("horizontal-tb", "input", (25.0, 60.0), (45.0, 60.0), 1),
+            ("vertical-lr", "input", (60.0, 25.0), (60.0, 45.0), 1),
+            ("vertical-rl", "input", (60.0, 25.0), (60.0, 45.0), 1),
+            ("sideways-lr", "input", (60.0, 95.0), (60.0, 75.0), 1),
+            ("sideways-rl", "input", (60.0, 25.0), (60.0, 45.0), 1),
+            ("vertical-lr", "textarea", (30.0, 25.0), (30.0, 45.0), 4),
+            ("vertical-rl", "textarea", (90.0, 25.0), (90.0, 45.0), 4),
+            ("sideways-lr", "textarea", (30.0, 95.0), (30.0, 75.0), 4),
+            ("sideways-rl", "textarea", (90.0, 25.0), (90.0, 45.0), 4),
+        ];
+        let mut mismatches = Vec::new();
+        for (mode, tag, start, end, offset) in controls {
+            let control = if tag == "input" {
+                "<input id=editor value='ABCD'>"
+            } else {
+                "<textarea id=editor>AB\nCDEF</textarea>"
+            };
+            let html = format!(
+                "<!doctype html><style>body{{margin:0}} #editor{{display:block;appearance:none;
+                 writing-mode:{mode};font:20px/1 Ahem;box-sizing:border-box;width:120px;height:120px;
+                 margin:16px;padding:0;border:0;overflow:hidden;resize:none}}</style>{control}"
+            );
+            let document = crate::browser::BrowserDocument::new(crate::parse_html(&html));
+            let mut view = BrowserView::new(240.0, 180.0, PageLoadOptions::default());
+            view.renderer.font_system.db_mut().load_font_file(&font).unwrap();
+            view.attach_document(document.clone());
+            let mut pixels = Pixmap::new(240, 180).unwrap();
+            view.paint_into(&mut pixels, 0, 0, 1.0);
+
+            let id = document.read().get_element_by_id("editor").unwrap();
+            let rect = document.read().get_node(id).unwrap().layout.content_rect;
+            let start = (rect.x + start.0, rect.y + start.1);
+            let end = (rect.x + end.0, rect.y + end.1);
+
+            view.handle_mouse_button(HtmlEventType::MouseDown, start.0, start.1, 0);
+            let caret = {
+                let doc = document.read();
+                (doc.selection_start(id), doc.selection_end(id))
+            };
+            view.handle_mouse_move(end.0, end.1);
+            view.handle_mouse_button(HtmlEventType::MouseUp, end.0, end.1, 0);
+            let doc = document.read();
+            let drag = (doc.selection_start(id), doc.selection_end(id));
+            let forward = doc.selection_direction(id) == Some("forward");
+            let expected_caret = (Some(offset), Some(offset));
+            let expected_drag = (Some(offset), Some(offset + 1));
+            let matches = caret == expected_caret && drag == expected_drag && forward;
+            eprintln!("{mode} {tag} caret {caret:?} expected {expected_caret:?}; drag {drag:?} expected {expected_drag:?}; forward {forward}");
+            if !matches {
+                mismatches.push((mode, tag));
+            }
+            assert_eq!((doc.scroll_x, doc.scroll_y), (0.0, 0.0));
+        }
+        assert!(mismatches.is_empty(), "mismatched controls: {mismatches:?}");
+    }
+
+    #[test]
+    fn native_vertical_caret_bar_follows_the_painted_insertion_offset() {
+        let ahem = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("data/wpt/wpt/fonts/Ahem.ttf");
+        if !ahem.is_file() {
+            eprintln!("WPT Ahem fixture unavailable");
+            return;
+        }
+
+        let mut mismatches = Vec::new();
+        for (mode, markup, position, physical_y) in [
+            ("vertical-lr", "<input id=editor value=ABCD>", (60.0, 25.0), 20.0),
+            ("vertical-rl", "<input id=editor value=ABCD>", (60.0, 25.0), 20.0),
+            ("sideways-rl", "<input id=editor value=ABCD>", (60.0, 25.0), 20.0),
+            ("sideways-lr", "<input id=editor value=ABCD>", (60.0, 95.0), 100.0),
+            ("vertical-lr", "<textarea id=editor>AB\nCDEF</textarea>", (30.0, 25.0), 20.0),
+            ("vertical-rl", "<textarea id=editor>AB\nCDEF</textarea>", (90.0, 25.0), 20.0),
+            ("sideways-lr", "<input id=editor placeholder=ABCD>", (60.0, 115.0), 119.0),
+        ] {
+            for scale in [1.0, 2.0] {
+                let css = format!(
+                    "<!doctype html><style>body{{margin:0;background:white}} #editor{{display:block;
+                     appearance:none;writing-mode:{mode};font:20px/1 Ahem;box-sizing:border-box;
+                     width:120px;height:120px;margin:16px;padding:0;border:0;overflow:hidden;
+                     resize:none;outline:0;color:black;caret-color:blue}}</style>{markup}"
+                );
+                let document = crate::browser::BrowserDocument::new(crate::parse_html(&css));
+                let mut view = BrowserView::new(240.0, 180.0, PageLoadOptions::default());
+                view.renderer.font_system.db_mut().load_font_file(&ahem).unwrap();
+                view.attach_document(document.clone());
+                let mut pixels = Pixmap::new((240.0 * scale) as u32, (180.0 * scale) as u32).unwrap();
+                view.paint_into(&mut pixels, 0, 0, scale);
+                let id = document.read().get_element_by_id("editor").unwrap();
+                let rect = document.read().get_node(id).unwrap().layout.content_rect;
+                for event in [HtmlEventType::MouseDown, HtmlEventType::MouseUp] {
+                    view.handle_mouse_button(event, rect.x + position.0, rect.y + position.1, 0);
+                }
+                view.paint_into(&mut pixels, 0, 0, scale);
+
+                let mut bounds = None;
+                for (at, pixel) in pixels.pixels().iter().enumerate() {
+                    if pixel.red() < 64 && pixel.green() < 64 && pixel.blue() > 192 {
+                        let x = at % pixels.width() as usize;
+                        let y = at / pixels.width() as usize;
+                        bounds = Some(bounds.map_or((x, y, x, y), |(l, t, r, b): (usize, usize, usize, usize)| {
+                            (l.min(x), t.min(y), r.max(x), b.max(y))
+                        }));
+                    }
+                }
+                let ok = bounds.is_some_and(|(l, t, r, b)| {
+                    let (l, t, r, b) = (l as f32 / scale, t as f32 / scale,
+                        (r + 1) as f32 / scale, (b + 1) as f32 / scale);
+                    r - l >= 15.0 && b - t <= 2.0 && (t - rect.y - physical_y).abs() <= 1.0
+                        && l >= rect.x && r <= rect.right() && t >= rect.y && b <= rect.bottom()
+                });
+                eprintln!("{mode} {markup} DPR {scale}: bounds {bounds:?} from {rect:?}");
+                if !ok {
+                    mismatches.push((mode, markup, scale));
+                }
+            }
+        }
+        assert!(mismatches.is_empty(), "mismatched caret masks: {mismatches:?}");
+    }
+
+    #[test]
+    fn native_vertical_caret_reveal_scrolls_the_editor_without_moving_the_viewport() {
+        let ahem = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("data/wpt/wpt/fonts/Ahem.ttf");
+        if !ahem.is_file() {
+            eprintln!("WPT Ahem fixture unavailable");
+            return;
+        }
+
+        let mut mismatches = Vec::new();
+        for (control, expected_offset, scroll_x, scroll_y) in [
+            ("<input id=editor value=ABCDEFGH>", 8, false, true),
+            ("<textarea id=editor>AB\nCD\nEF\nGH\nIJ</textarea>", 14, true, false),
+        ] {
+            let html = format!(
+                "<!doctype html><style>body{{margin:0;min-height:500px}} #editor{{display:block;
+                 appearance:none; writing-mode:vertical-lr;font:20px/1 Ahem;box-sizing:border-box;
+                 width:40px;height:60px;margin:16px;padding:0;border:0;overflow:hidden;
+                 resize:none;caret-color:blue}}</style>{control}"
+            );
+            let doc = crate::browser::BrowserDocument::new(crate::parse_html(&html));
+            let mut view = BrowserView::new(240.0, 180.0, PageLoadOptions::default());
+            view.renderer.font_system.db_mut().load_font_file(&ahem).unwrap();
+            view.attach_document(doc.clone());
+            let mut pixels = Pixmap::new(240, 180).unwrap();
+            view.paint_into(&mut pixels, 0, 0, 1.0);
+            let id = doc.read().get_element_by_id("editor").unwrap();
+            let rect = doc.read().get_node(id).unwrap().layout.content_rect;
+            for event in [HtmlEventType::MouseDown, HtmlEventType::MouseUp] {
+                view.handle_mouse_button(event, rect.x + 10.0, rect.y + 5.0, 0);
+            }
+            let mac = cfg!(target_os = "macos");
+            assert!(view.handle_key(HtmlEventType::KeyDown, 35, None, !mac, false, false, mac));
+            view.paint_into(&mut pixels, 0, 0, 1.0);
+
+            let doc = doc.read();
+            let offset = doc.selection_end(id);
+            let editor = doc.get_node(id).unwrap();
+            let scroll = (editor.layout.scroll_left, editor.layout.scroll_top);
+            let viewport = (doc.scroll_x, doc.scroll_y);
+            eprintln!("{control} offset={offset:?} editor={scroll:?} viewport={viewport:?}");
+            let matches = offset == Some(expected_offset) && (scroll.0 > 0.0) == scroll_x
+                && (scroll.1 > 0.0) == scroll_y && viewport == (0.0, 0.0);
+            if !matches {
+                mismatches.push(control);
+            }
+        }
+        assert!(mismatches.is_empty(), "mismatched reveal cases: {mismatches:?}");
+    }
+
+    #[test]
+    fn native_signed_vertical_editor_reveals_the_caret_without_moving_the_viewport() {
+        let ahem = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("data/wpt/wpt/fonts/Ahem.ttf");
+        if !ahem.is_file() {
+            eprintln!("WPT Ahem fixture unavailable");
+            return;
+        }
+        let single = "<input id=editor value=ABCDEFGH>";
+        let long = "<textarea id=editor wrap=off>ABCDEFGH</textarea>";
+        let columns = "<textarea id=editor>AB\nCD\nEF\nGH\nIJ</textarea>";
+        for (markup, flow, end_offset, extent, home_scroll, end_scroll, requested_scroll) in [
+            (columns, "vertical-rl", 14, (100.0, 60.0), (0.0, 0.0), (-60.0, 0.0), Some((-60.0, 0.0))),
+            (single, "sideways-lr", 8, (40.0, 160.0), (0.0, 0.0), (0.0, -100.0), None),
+            (long, "vertical-lr;direction:rtl", 8, (40.0, 160.0), (0.0, -100.0), (0.0, 0.0), Some((0.0, -100.0))),
+            (columns, "vertical-lr", 14, (100.0, 60.0), (0.0, 0.0), (60.0, 0.0), Some((60.0, 0.0))),
+            (single, "vertical-lr", 8, (40.0, 60.0), (0.0, 0.0), (0.0, 101.5), None),
+        ] {
+            let html = format!("<!doctype html><style>body{{margin:0;min-height:500px}}
+                #editor{{display:block;appearance:none;font:20px/1 Ahem;box-sizing:border-box;
+                width:40px;height:60px;margin:16px;padding:0;border:0;outline:none;overflow:hidden;
+                white-space:pre;resize:none;caret-color:blue;color:black;background:white;writing-mode:{flow}}}
+                </style>{markup}");
+            let doc = crate::browser::BrowserDocument::new(crate::parse_html(&html));
+            let mut view = BrowserView::new(240.0, 180.0, PageLoadOptions::default());
+            view.renderer.font_system.db_mut().load_font_file(&ahem).unwrap();
+            view.attach_document(doc.clone());
+            let mut pixels = Pixmap::new(240, 180).unwrap();
+            view.paint_into(&mut pixels, 0, 0, 1.0);
+            let id = doc.read().get_element_by_id("editor").unwrap();
+            let rect = doc.read().get_node(id).unwrap().layout.content_rect;
+            for event in [HtmlEventType::MouseDown, HtmlEventType::MouseUp] {
+                view.handle_mouse_button(event, rect.x + rect.w / 2.0, rect.y + rect.h / 2.0, 0);
+            }
+
+            let mac = cfg!(target_os = "macos");
+            for (key, offset, scroll) in [(36, 0, home_scroll), (35, end_offset, end_scroll)] {
+                assert!(view.handle_key(HtmlEventType::KeyDown, key, None, !mac, false, false, mac));
+                view.paint_into(&mut pixels, 0, 0, 1.0);
+                let doc = doc.read();
+                let editor = doc.get_node(id).unwrap();
+                let caret_pixels: Vec<_> = pixels.data().chunks_exact(4).enumerate()
+                    .filter(|(_, p)| p[2] > 200 && p[0] < 25 && p[1] < 25 && p[3] > 200)
+                    .map(|(index, _)| ((index % pixels.width() as usize) as f32,
+                        (index / pixels.width() as usize) as f32)).collect();
+                assert!(!caret_pixels.is_empty() && caret_pixels.iter().all(|&(x, y)|
+                    x >= rect.x && x < rect.right() && y >= rect.y && y < rect.bottom()),
+                    "{flow} {markup}, key {key}: caret must be visible inside the editor ({rect:?})");
+                assert_eq!((doc.selection_start(id), doc.selection_end(id)), (Some(offset), Some(offset)),
+                    "{flow} {markup}, key {key}: source selection");
+                assert_eq!((editor.layout.scroll_width, editor.layout.scroll_height), extent,
+                    "{flow} {markup}: measured value extent");
+                assert_eq!((doc.element_scroll_left(id), doc.element_scroll_top(id)), scroll,
+                    "{flow} {markup}, key {key}: signed editor offset");
+                assert_eq!((doc.scroll_x, doc.scroll_y), (0.0, 0.0), "{flow} {markup}: viewport");
+            }
+
+            if let Some((x, y)) = requested_scroll {
+                let mut doc = doc.write();
+                doc.element_scroll_to(id, x * 10.0, y * 10.0);
+                assert_eq!((doc.element_scroll_left(id), doc.element_scroll_top(id)), (x, y), "{flow}: CSSOM range");
+                assert_eq!(doc.selection_start(id), Some(end_offset), "{flow}: CSSOM preserves selection");
+            }
+            if let Some(token) = view.visible_input_presentation_token() {
+                assert!(view.acknowledge_visible_input_presentation(token));
+            }
+            let value = doc.read().value(id);
+            let assert_short_value = |action| {
+                let doc = doc.read();
+                assert_eq!(doc.value(id), "A", "{flow} {markup}: {action} replaces the value");
+                assert_eq!((doc.element_scroll_width(id), doc.element_scroll_height(id)), (40.0, 60.0),
+                    "{flow} {markup}: {action} shrinks the scrollable extent");
+                assert_eq!((doc.element_scroll_left(id), doc.element_scroll_top(id)), (0.0, 0.0),
+                    "{flow} {markup}: {action} retires stale offsets");
+                assert_eq!(doc.selection_start(id), Some(1), "{flow}: {action} preserves the caret index");
+            };
+            let settle_external_value = |view: &mut BrowserView| {
+                assert!(doc.read().has_dirty_layout(), "{flow}: value setter invalidates layout");
+                let mut idle = ControlFlow::Wait;
+                view.collect_idle_flow(&mut idle);
+                // A preexisting scroll change can take priority on the first idle turn.
+                if doc.read().has_dirty_layout() {
+                    view.collect_idle_flow(&mut idle);
+                }
+                assert!(!doc.read().has_dirty_layout(), "{flow}: idle commits the external edit");
+            };
+            doc.write().set_value(id, "A");
+            settle_external_value(&mut view);
+            view.paint_into(&mut pixels, 0, 0, 1.0);
+            assert_short_value("IDL setter");
+
+            if extent != (40.0, 60.0) {
+                {
+                    let mut doc = doc.write();
+                    doc.set_value(id, &value);
+                    assert!(doc.set_selection_range(id, 1, end_offset, None));
+                }
+                settle_external_value(&mut view);
+                {
+                    let doc = doc.read();
+                    assert_eq!((doc.element_scroll_width(id), doc.element_scroll_height(id)), extent,
+                        "{flow} {markup}: restore the full value before deleting it");
+                }
+                assert!(view.handle_key(HtmlEventType::KeyDown, 8, None, false, false, false, false));
+                assert!(doc.read().has_dirty_layout(), "{flow}: Backspace invalidates layout");
+                view.paint_into(&mut pixels, 0, 0, 1.0);
+                assert_short_value("Backspace");
+            }
+        }
+    }
+
+    #[test]
+    fn native_input_cssom_scroll_repaints_unfocused_editors_without_layout() {
+        let ahem = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("data/wpt/wpt/fonts/Ahem.ttf");
+        if !ahem.is_file() {
+            eprintln!("WPT Ahem fixture unavailable");
+            return;
+        }
+        let page = |markup: &str| format!("<!doctype html><style>body{{margin:0}}
+            input{{display:block;appearance:none;box-sizing:border-box;width:160px;
+            font:20px/1 Ahem;border:0;padding-inline:20px 60px;background:yellow}}
+            .panned{{padding-inline-start:40px}}</style>{markup}");
+        let view_for = |markup: &str| {
+            let doc = crate::browser::BrowserDocument::new(crate::parse_html(&page(markup)));
+            let mut view = BrowserView::new(240.0, 180.0, PageLoadOptions::default());
+            view.renderer.font_system.db_mut().load_font_file(&ahem).unwrap();
+            view.attach_document(doc.clone());
+            (view, doc)
+        };
+        let (mut view, doc) = view_for(r#"<input id=ltr value="X  XpX" dir=ltr>
+            <input id=rtl value="XpX  X" dir=rtl><input id=hold value="X  XpX" dir=ltr>
+            <input id=fitting value="X  X" dir=ltr>"#);
+        let mut initial = Pixmap::new(240, 180).unwrap();
+        view.paint_into(&mut initial, 0, 0, 1.0);
+        let (ltr, rtl, hold, fitting, generation) = {
+            let doc = doc.read();
+            let id = |name| doc.get_element_by_id(name).unwrap();
+            (id("ltr"), id("rtl"), id("hold"), id("fitting"), doc.layout_generation)
+        };
+        {
+            let mut doc = doc.write();
+            for (editor, limit) in [(ltr, 40.0), (rtl, -40.0)] {
+                assert_eq!(doc.client_width(editor), 160.0);
+                assert_eq!(doc.element_scroll_width(editor), 200.0);
+                assert_eq!(doc.element_scroll_left(editor), 0.0);
+                doc.element_scroll_to(editor, limit * 25.0, 1000.0);
+                assert_eq!(doc.element_scroll_left(editor), limit);
+                assert_eq!(doc.element_scroll_top(editor), 0.0);
+                doc.element_scroll_to(editor, -limit * 25.0, -1000.0);
+                assert_eq!(doc.element_scroll_left(editor), 0.0);
+                doc.element_scroll_by(editor, limit, 10.0);
+                assert_eq!(doc.element_scroll_left(editor), limit);
+            }
+            doc.element_scroll_to(fitting, 1000.0, 1000.0);
+            assert_eq!(doc.element_scroll_left(fitting), 0.0);
+            assert_eq!(doc.element_scroll_width(fitting), 160.0);
+            assert_eq!(doc.element_scroll_left(hold), 0.0);
+            assert_eq!(doc.focused_box, 0);
+            assert_eq!((doc.scroll_x, doc.scroll_y), (0.0, 0.0));
+        }
+        let mut panned = Pixmap::new(240, 180).unwrap();
+        let mut idle = ControlFlow::Wait;
+        view.collect_idle_flow(&mut idle);
+        view.paint_into(&mut panned, 0, 0, 1.0);
+        assert_eq!(doc.read().layout_generation, generation);
+
+        let (mut reference, _) = view_for(r#"<input class=panned value=XpX dir=ltr>
+            <input class=panned value=XpX dir=rtl><input value="X  X" dir=ltr>
+            <input value="X  X" dir=ltr>"#);
+        let mut expected = Pixmap::new(240, 180).unwrap();
+        reference.paint_into(&mut expected, 0, 0, 1.0);
+        assert!(panned.data() == expected.data(), "the retained editors repaint with both signed pans");
+        assert!(panned.data() != initial.data(), "the test reaches visibly different text");
+
+        {
+            let mut doc = doc.write();
+            doc.element_scroll_to(ltr, 0.0, 0.0);
+            doc.element_scroll_to(rtl, 0.0, 0.0);
+        }
+        view.collect_idle_flow(&mut idle);
+        view.paint_into(&mut panned, 0, 0, 1.0);
+        assert_eq!(doc.read().layout_generation, generation);
+        assert!(panned.data() == initial.data(), "returning to the origins restores the old LTR and RTL pixels");
+
+        {
+            let mut doc = doc.write();
+            for (editor, limit) in [(ltr, 40.0), (rtl, -40.0)] {
+                doc.element_scroll_to_with_options(editor, crate::dom::api::ScrollToOptions {
+                    left: Some(limit), top: None, behavior: crate::dom::api::ScrollBehavior::Smooth,
+                });
+                assert_eq!(doc.element_scroll_left(editor), 0.0);
+            }
+            let update = doc.tick_smooth_scrolls(Instant::now() + Duration::from_secs(1));
+            assert!(update.element_changed);
+            assert_eq!(doc.element_scroll_left(ltr), 40.0);
+            assert_eq!(doc.element_scroll_left(rtl), -40.0);
+        }
+        view.collect_idle_flow(&mut idle);
+        view.paint_into(&mut panned, 0, 0, 1.0);
+        assert_eq!(doc.read().layout_generation, generation);
+        assert!(panned.data() == expected.data(), "a smooth input scroll repaints at the same signed limits");
+    }
+
+    #[test]
+    fn native_horizontal_input_uses_one_origin_for_value_caret_and_selection() {
+        let ahem = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("data/wpt/wpt/fonts/Ahem.ttf");
+        if !ahem.is_file() {
+            eprintln!("WPT Ahem fixture unavailable");
+            return;
+        }
+        for (direction, clicked, home, end) in [("ltr", 1, 0.0, 101.5), ("rtl", 6, -100.0, 0.0)] {
+            let html = format!("<!doctype html><style>body{{margin:0;min-height:500px}}
+                input{{display:block;appearance:none;font:20px/1 Ahem;box-sizing:border-box;
+                width:60px;height:40px;margin:16px;padding:0;border:0;outline:none;caret-color:blue;
+                color:black;background:white;direction:{direction}}}</style><input id=editor value=ABCDEFGH>");
+            let document = crate::browser::BrowserDocument::new(crate::parse_html(&html));
+            let mut view = BrowserView::new(240.0, 180.0, PageLoadOptions::default());
+            view.renderer.font_system.db_mut().load_font_file(&ahem).unwrap();
+            view.attach_document(document.clone());
+            let mut pixels = Pixmap::new(240, 180).unwrap();
+            view.paint_into(&mut pixels, 0, 0, 1.0);
+            let id = document.read().get_element_by_id("editor").unwrap();
+            let rect = document.read().get_node(id).unwrap().layout.content_rect;
+            for event in [HtmlEventType::MouseDown, HtmlEventType::MouseUp] {
+                view.handle_mouse_button(event, rect.x + 20.0, rect.y + 20.0, 0);
+            }
+            assert_eq!(document.read().selection_start(id), Some(clicked), "{direction}: hit at editor origin");
+            let mac = cfg!(target_os = "macos");
+            for (key, offset, scroll) in [(36, 0, home), (35, 8, end)] {
+                assert!(view.handle_key(HtmlEventType::KeyDown, key, None, !mac, false, false, mac));
+                view.paint_into(&mut pixels, 0, 0, 1.0);
+                let doc = document.read();
+                assert_eq!((doc.selection_start(id), doc.selection_end(id)), (Some(offset), Some(offset)),
+                    "{direction}, key {key}: native selection tracks the source index");
+                assert_eq!((doc.element_scroll_left(id), doc.element_scroll_top(id)), (scroll, 0.0),
+                    "{direction}, key {key}: native caret reveals from the value origin");
+                assert_eq!((doc.scroll_x, doc.scroll_y), (0.0, 0.0));
+                assert!(pixels.data().chunks_exact(4).any(|p| p[2] > 200 && p[0] < 25 && p[1] < 25),
+                    "{direction}, key {key}: caret ink remains visible");
+            }
+            if direction == "ltr" {
+                let mut doc = document.write();
+                let options = crate::dom::api::ScrollToOptions {
+                    left: None, top: Some(20.0), behavior: crate::dom::api::ScrollBehavior::Auto,
+                };
+                doc.element_scroll_to_with_options(id, options);
+                doc.element_scroll_by_with_options(id, options);
+                assert_eq!(doc.element_scroll_left(id), end, "omitted x preserves the caret overhang");
+                assert_eq!(doc.element_scroll_top(id), 0.0);
+            }
+            if direction == "rtl" {
+                assert_eq!(document.read().element_scroll_width(id), 160.0);
+                assert!(view.handle_key(HtmlEventType::KeyDown, 36, None, !mac, false, false, mac));
+                view.paint_into(&mut pixels, 0, 0, 1.0);
+                assert_eq!(document.read().element_scroll_left(id), -100.0);
+                let generation = document.read().layout_generation;
+                assert!(document.write().set_selection_range(id, 1, 8, None));
+                assert!(view.handle_key(HtmlEventType::KeyDown, 8, None, false, false, false, false));
+                view.paint_into(&mut pixels, 0, 0, 1.0);
+                let doc = document.read();
+                assert_eq!(doc.value(id), "A");
+                assert_eq!(doc.selection_start(id), Some(1));
+                assert_eq!(doc.element_scroll_width(id), 60.0);
+                assert_eq!(doc.element_scroll_left(id), 0.0);
+                assert_eq!(doc.layout_generation, generation, "editing refreshes inner metrics without page layout");
+            }
+        }
+    }
+
+    #[test]
+    fn native_rtl_input_indent_participates_in_alignment_and_reveal() {
+        let ahem = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("data/wpt/wpt/fonts/Ahem.ttf");
+        if !ahem.is_file() {
+            eprintln!("WPT Ahem fixture unavailable");
+            return;
+        }
+        for (style, value, extent, home, end) in [
+            ("text-align:left;text-indent:20px", "ABCDEFGH", 180.0, (-120.0, 0), (-18.5, 58)),
+            ("text-align:center;text-indent:-20px", "ABCDEFGH", 140.0, (-80.0, 0), (0.0, 58)),
+            ("text-align:center;text-indent:20px", "AB", 60.0, (0.0, 0), (0.0, 40)),
+            ("text-align:left;text-indent:-20px", "AB", 60.0, (0.0, 0), (0.0, 40)),
+            ("text-align:center;text-indent:-30px", "ABCD", 60.0, (0.0, 5), (0.0, 58)),
+        ] {
+            let html = format!("<!doctype html><style>body{{margin:0}}
+                input{{display:block;appearance:none;font:20px/1 Ahem;box-sizing:border-box;
+                width:60px;height:40px;margin:16px;padding:0;border:0;outline:none;caret-color:blue;
+                color:black;background:white;{style}}}</style><input id=editor dir=rtl value={value}>");
+            let document = crate::browser::BrowserDocument::new(crate::parse_html(&html));
+            let mut view = BrowserView::new(240.0, 180.0, PageLoadOptions::default());
+            view.renderer.font_system.db_mut().load_font_file(&ahem).unwrap();
+            view.attach_document(document.clone());
+            let mut pixels = Pixmap::new(240, 180).unwrap();
+            view.paint_into(&mut pixels, 0, 0, 1.0);
+            let id = document.read().get_element_by_id("editor").unwrap();
+            let rect = document.read().get_node(id).unwrap().layout.content_rect;
+            assert_eq!(document.read().element_scroll_width(id), extent, "{style}: cold value extent");
+            for event in [HtmlEventType::MouseDown, HtmlEventType::MouseUp] {
+                view.handle_mouse_button(event, rect.x + 25.0, rect.y + 20.0, 0);
+            }
+            let mac = cfg!(target_os = "macos");
+            for (key, offset, (scroll, caret_x)) in [(36, 0, home), (35, value.len() as u32, end)] {
+                assert!(view.handle_key(HtmlEventType::KeyDown, key, None, !mac, false, false, mac));
+                view.paint_into(&mut pixels, 0, 0, 1.0);
+                let doc = document.read();
+                assert_eq!((doc.selection_start(id), doc.selection_end(id)), (Some(offset), Some(offset)),
+                    "{style}, key {key}: exact source end");
+                assert_eq!((doc.element_scroll_left(id), doc.element_scroll_top(id)), (scroll, 0.0),
+                    "{style}, key {key}: signed editor offset");
+                assert_eq!(doc.element_scroll_width(id), extent, "{style}: warm extent equals cold extent");
+                let min_x = pixels.data().chunks_exact(4).enumerate()
+                    .filter(|(_, p)| p[2] > 200 && p[0] < 25 && p[1] < 25)
+                    .map(|(index, _)| index % pixels.width() as usize).min();
+                assert_eq!(min_x, Some(rect.x as usize + caret_x), "{style}, key {key}: visible caret column");
+            }
+        }
+    }
+
+    #[test]
+    fn native_horizontal_textarea_scrolls_and_reveals_from_its_inline_start() {
+        let ahem = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("data/wpt/wpt/fonts/Ahem.ttf");
+        if !ahem.is_file() {
+            eprintln!("WPT Ahem fixture unavailable");
+            return;
+        }
+        for (direction, home, end, limit, clicked) in [
+            ("ltr", 0.0, 100.0, 100.0, 6),
+            ("rtl", -100.0, 0.0, -100.0, 1),
+        ] {
+            let html = format!("<!doctype html><style>body{{margin:0;min-height:500px}}
+                #editor{{display:block;appearance:none;font:20px/1 Ahem;box-sizing:border-box;
+                width:60px;height:40px;margin:16px;padding:0;border:0;outline:none;overflow:hidden;
+                white-space:pre;resize:none;caret-color:blue;color:black;background:white;direction:{direction}}}
+                </style><textarea id=editor wrap=off>ABCDEFGH</textarea>");
+            let doc = crate::browser::BrowserDocument::new(crate::parse_html(&html));
+            let mut view = BrowserView::new(240.0, 180.0, PageLoadOptions::default());
+            view.renderer.font_system.db_mut().load_font_file(&ahem).unwrap();
+            view.attach_document(doc.clone());
+            let mut pixels = Pixmap::new(240, 180).unwrap();
+            view.paint_into(&mut pixels, 0, 0, 1.0);
+            let id = doc.read().get_element_by_id("editor").unwrap();
+            let rect = doc.read().get_node(id).unwrap().layout.content_rect;
+            let click = |view: &mut BrowserView, x: f32| {
+                for event in [HtmlEventType::MouseDown, HtmlEventType::MouseUp] {
+                    view.handle_mouse_button(event, rect.x + x, rect.y + 10.0, 0);
+                }
+            };
+            click(&mut view, 25.0);
+            let mac = cfg!(target_os = "macos");
+            for (key, offset, scroll) in [(36, 0, home), (35, 8, end)] {
+                assert!(view.handle_key(HtmlEventType::KeyDown, key, None, !mac, false, false, mac));
+                view.paint_into(&mut pixels, 0, 0, 1.0);
+                let doc = doc.read();
+                assert_eq!((doc.selection_start(id), doc.selection_end(id)), (Some(offset), Some(offset)),
+                    "{direction}, key {key}: the source selection remains exact");
+                assert_eq!((doc.element_scroll_left(id), doc.element_scroll_top(id)), (scroll, 0.0),
+                    "{direction}, key {key}: the caret reveals across the signed range");
+                assert_eq!((doc.scroll_x, doc.scroll_y), (0.0, 0.0), "{direction}: viewport stays still");
+                assert!(pixels.data().chunks_exact(4).any(|p| p[2] > 200 && p[0] < 25 && p[1] < 25),
+                    "{direction}, key {key}: the caret remains visible");
+            }
+            doc.write().element_scroll_to(id, limit * -10.0, 0.0);
+            assert_eq!(doc.read().element_scroll_left(id), 0.0, "{direction}: the opposite side clamps to origin");
+            doc.write().element_scroll_to(id, limit * 10.0, 0.0);
+            view.paint_into(&mut pixels, 0, 0, 1.0);
+            assert_eq!(doc.read().element_scroll_left(id), limit, "{direction}: full signed CSSOM scroll survives paint");
+            click(&mut view, 20.0);
+            assert_eq!(doc.read().selection_start(id), Some(clicked), "{direction}: hit sees the revealed glyphs");
+
+            assert!(doc.write().set_selection_range(id, 1, 8, None));
+            assert!(view.handle_key(HtmlEventType::KeyDown, 8, None, false, false, false, false));
+            view.paint_into(&mut pixels, 0, 0, 1.0);
+            let doc = doc.read();
+            assert_eq!(doc.value(id), "A");
+            assert_eq!(doc.element_scroll_width(id), 60.0, "{direction}: the short value retires overflow");
+            assert_eq!(doc.element_scroll_left(id), 0.0, "{direction}: no stale offset after Backspace");
+        }
     }
 
     #[test]
@@ -8163,6 +9613,63 @@ mod tests {
                 .text_content()
                 .contains("First page")
         );
+        // The cached document's styles and geometry are reused, not recomputed.
+        let frame = view.stream_frame.as_ref().unwrap();
+        assert!(!frame.doc.style_dirty && frame.has_committed_body_layout());
+        let generation = frame.doc.layout_generation;
+        let ((), counts) = crate::layout::resize_provenance_counts::measure(|| {
+            view.update_streamed_frame_before_paint();
+        });
+        assert_eq!(counts[..2], [0, 0], "restore runs no cascade: {counts:?}");
+        assert_eq!(view.stream_frame.as_ref().unwrap().doc.layout_generation, generation);
+        let mut pixels = Pixmap::new(480, 320).unwrap();
+        view.paint_into(&mut pixels, 0, 0, 1.0);
+        assert!(pixels.data().chunks_exact(4).any(|pixel| pixel[0] < 128), "restored page paints its text");
+    }
+
+    #[test]
+    fn horizontal_rtl_viewport_history_preserves_the_right_relative_scroll_on_resize() {
+        let mut view = BrowserView::new(300.0, 100.0, PageLoadOptions::default());
+        let first_url = "about:rtl-history-first";
+        view.url = first_url.into();
+        view.stream_frame = Some(EngineFrame::empty(300.0, 100.0));
+        view.stream_frame.as_mut().unwrap().start_streaming(first_url);
+        view.feed_streaming_chunk(first_url, "<!doctype html><html dir=rtl><style>\
+            html{width:1200px;overflow:hidden;background:red}body{margin:0}\
+            .row{display:flex;height:100px}.tile{flex:0 0 100px}\
+            #second{background:green}.after{flex:0 0 1000px}</style><body>\
+            <div class=row><div class=tile></div><div id=second class=tile></div><div class=after></div></div>");
+        view.stream_frame.as_mut().unwrap().finish_loading();
+        view.update_streamed_frame_before_paint();
+        view.loading = false;
+        view.set_history_entry(1);
+
+        assert!(view.scroll_to(-100.0, 0.0));
+        let second = view.document().unwrap().get_element_by_id("second").unwrap();
+        assert_eq!(view.document().unwrap().get_bounding_client_rect(second).unwrap().right(), 300.0);
+
+        assert!(view.scroll_presentation_pending());
+        view.resize(100.0, 100.0);
+        assert!(!view.scroll_presentation_pending());
+        let doc = view.document().unwrap();
+        assert_eq!(doc.scroll_x, -100.0);
+        assert_eq!(doc.get_bounding_client_rect(second).unwrap().right(), 100.0);
+        drop(doc);
+
+        view.resize(300.0, 100.0);
+        assert!(view.scroll_to(0.0, 0.0));
+        assert!(view.scroll_to(-100.0, 0.0));
+        view.navigate_history("about:rtl-history-second".into(), 2, false);
+        assert_eq!(view.history_cache.len(), 1);
+        view.navigate_history(first_url.into(), 1, true);
+        assert_eq!(view.document().unwrap().scroll_x, -100.0);
+        view.resize(100.0, 100.0);
+        let mut pixels = Pixmap::new(100, 100).unwrap();
+        view.paint_into(&mut pixels, 0, 0, 1.0);
+        let doc = view.document().unwrap();
+        assert_eq!(doc.scroll_x, -100.0);
+        assert_eq!(doc.get_bounding_client_rect(second).unwrap().right(), 100.0);
+        assert!(pixels.data().chunks_exact(4).all(|pixel| pixel == [0, 128, 0, 255]));
     }
 
     #[test]
@@ -8287,7 +9794,7 @@ mod tests {
         assert!(doc.scroll_y > 0.0);
         let target = doc.fragment_target_id();
         assert_eq!(
-            doc.get_node(target).unwrap().style.color,
+            doc.get_node(target).unwrap().style.text.color,
             crate::Color::rgb(255, 0, 0)
         );
     }
@@ -8453,7 +9960,7 @@ mod tests {
 
         let frame = view.stream_frame.as_mut().unwrap();
         let id = frame.doc.get_element_by_id("message").unwrap();
-        frame.doc.find_webcore_mut(id).unwrap().layout.layout_dirty = true;
+        frame.doc.find_webcore_for_layout_mut(id).unwrap().layout.layout_dirty = true;
         view.last_stream_frame_update = Some(Instant::now() - Duration::from_secs(1));
         assert!(view.stream_update_pending());
         assert!(view.drive_idle_for_test());
@@ -8650,9 +10157,134 @@ mod tests {
         let y = rect.y + rect.h * 0.5;
 
         view.handle_mouse_button(HtmlEventType::MouseDown, x, y, 2);
+        assert!(view.take_context_menu_request().is_none());
         view.handle_mouse_button(HtmlEventType::MouseUp, x, y, 2);
 
         assert_eq!(*seen.lock().unwrap(), Some(2));
+        assert_eq!(view.take_context_menu_request(), Some(ContextMenuRequest { target, x, y }));
+        assert!(view.take_context_menu_request().is_none());
+        assert!(!view.document().unwrap().stylesheet.inspect_mode);
+    }
+
+    #[test]
+    fn contextmenu_bubbles_and_prevent_default_suppresses_host_menu() {
+        let mut doc = crate::parse_html("<body style='margin:0'><div id='parent'><button id='target'>Menu</button></div></body>");
+        let target = doc.get_element_by_id("target").unwrap();
+        let parent = doc.get_element_by_id("parent").unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let captured = seen.clone();
+        doc.add_event_listener(parent, "contextmenu", Box::new(move |event, _| {
+            captured.lock().unwrap().push((event.target, event.button, event.ctrl_key,
+                event.shift_key, event.alt_key, event.meta_key));
+            event.prevent_default();
+        }), crate::dom::events::ListenerOptions::default());
+        let mut view = BrowserView::new(240.0, 160.0, PageLoadOptions::default());
+        view.doc = Some(crate::browser::BrowserDocument::new(doc));
+        view.layout_active();
+        let rect = view.document().unwrap().get_box_by_id(target).unwrap().layout.border_rect;
+        let (x, y) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+        for kind in [HtmlEventType::MouseDown, HtmlEventType::MouseUp] {
+            view.handle_mouse_button_with_modifiers(kind, x, y, 2, true, true, true, true);
+        }
+        assert_eq!(*seen.lock().unwrap(), vec![(target, 2, true, true, true, true)]);
+        assert!(view.take_context_menu_request().is_none());
+        assert!(!view.document().unwrap().stylesheet.inspect_mode);
+    }
+
+    #[test]
+    fn contextmenu_does_not_activate_range_or_arm_primary_drag() {
+        let doc = crate::parse_html("<body style='margin:0'><input id='target' type='range' min='0' max='100' value='25' style='width:200px'></body>");
+        let target = doc.get_element_by_id("target").unwrap();
+        let mut view = BrowserView::new(240.0, 160.0, PageLoadOptions::default());
+        view.doc = Some(crate::browser::BrowserDocument::new(doc));
+        view.layout_active();
+        let rect = view.document().unwrap().get_box_by_id(target).unwrap().layout.border_rect;
+        let (x, y) = (rect.right() - 4.0, rect.y + rect.h / 2.0);
+        for kind in [HtmlEventType::MouseDown, HtmlEventType::MouseUp] {
+            view.handle_mouse_button(kind, x, y, 2);
+            let doc = view.document().unwrap();
+            assert_eq!(crate::types::input_value(doc.get_box_by_id(target).unwrap()), "25");
+            assert_eq!(doc.drag_source, 0);
+            assert_eq!(doc.dragging_range, 0);
+        }
+        assert!(view.take_context_menu_request().is_some());
+    }
+
+    #[test]
+    fn browser_document_attachment_cancels_the_previous_native_touch() {
+        use crate::dom::events::{ListenerOptions, WINDOW_TARGET};
+        use winit::dpi::PhysicalPosition;
+        use winit::event::{DeviceId, Touch, TouchPhase};
+
+        let html = "<!doctype html><style>body{margin:0}#owner{width:80px;height:50px}</style><div id=owner></div>";
+        let mut old = crate::parse_html(html);
+        let owner = old.get_element_by_id("owner").unwrap();
+        let trace = Arc::new(Mutex::new(Vec::new()));
+        let observed = trace.clone();
+        old.add_event_listener(WINDOW_TARGET, "touchcancel", Box::new(move |event, _| {
+            observed.lock().unwrap().push(event.target);
+        }), ListenerOptions::capture(true));
+        let mut replacement = crate::parse_html(html);
+        assert_eq!(replacement.get_element_by_id("owner"), Some(owner));
+        replacement.add_event_listener(WINDOW_TARGET, "touchend", Box::new(|_, _| {
+            panic!("a late contact end must not be delivered into the replacement");
+        }), ListenerOptions::capture(true));
+
+        let mut view = BrowserView::new(190.0, 120.0, PageLoadOptions::default());
+        let touch = |phase| WindowEvent::Touch(Touch {
+            device_id: DeviceId::dummy(), phase,
+            location: PhysicalPosition::new(12.0, 10.0), force: None, id: 17,
+        });
+        view.attach_document(crate::browser::BrowserDocument::new(old));
+        view.handle_window_event(&touch(TouchPhase::Started));
+        view.attach_document(crate::browser::BrowserDocument::new(replacement));
+        assert_eq!(*trace.lock().unwrap(), [owner]);
+        view.handle_window_event(&touch(TouchPhase::Ended));
+        assert_eq!(*trace.lock().unwrap(), [owner]);
+    }
+
+    #[test]
+    fn captured_browser_mouse_release_clicks_the_pointerup_owner() {
+        use crate::dom::events::{ListenerOptions, WINDOW_TARGET};
+        use crate::types::input_mouse::MOUSE_POINTER_ID;
+
+        let mut doc = crate::parse_html(
+            "<style>body{margin:0}div{position:absolute;top:0;width:70px;height:50px}             #press{left:0;width:12px}#owner{left:100px}#peer{left:12px}</style>             <div id=press></div><div id=owner></div><div id=peer></div>",
+        );
+        let press = doc.get_element_by_id("press").unwrap();
+        let owner = doc.get_element_by_id("owner").unwrap();
+        let peer = doc.get_element_by_id("peer").unwrap();
+        doc.add_event_listener(press, "pointerdown", Box::new(move |event, doc| {
+            assert_eq!(event.target, press);
+            assert_eq!(doc.set_pointer_capture(owner, MOUSE_POINTER_ID), Ok(()));
+        }), ListenerOptions::default());
+
+        let trace = Arc::new(Mutex::new(Vec::new()));
+        for kind in ["gotpointercapture", "pointermove", "pointerup", "lostpointercapture", "click"] {
+            let trace = trace.clone();
+            doc.add_event_listener(WINDOW_TARGET, kind, Box::new(move |event, doc| {
+                trace.lock().unwrap().push((
+                    event.event_type.clone(),
+                    event.target,
+                    doc.has_pointer_capture(owner, MOUSE_POINTER_ID),
+                ));
+            }), ListenerOptions::capture(true));
+        }
+
+        let mut view = BrowserView::new(250.0, 100.0, PageLoadOptions::default());
+        view.doc = Some(crate::browser::BrowserDocument::new(doc));
+        view.layout_active();
+        view.handle_mouse_button(HtmlEventType::MouseDown, 10.0, 12.0, 0);
+        view.handle_mouse_move(13.0, 14.0);
+        assert_eq!(view.document().unwrap().element_from_point(13.0, 14.0), Some(peer));
+        view.handle_mouse_button(HtmlEventType::MouseUp, 13.0, 14.0, 0);
+        assert_eq!(*trace.lock().unwrap(), vec![
+            ("gotpointercapture".to_owned(), owner, true),
+            ("pointermove".to_owned(), owner, true),
+            ("pointerup".to_owned(), owner, true),
+            ("lostpointercapture".to_owned(), owner, false),
+            ("click".to_owned(), owner, false),
+        ]);
     }
 
     #[test]
@@ -8908,7 +10540,7 @@ mod tests {
             360.0,
         );
         let off = doc.get_node(doc.get_element_by_id("off").unwrap()).unwrap();
-        assert_eq!(off.style.white_space, crate::types::WhiteSpace::Pre);
+        assert_eq!(off.style.text.white_space, crate::types::WhiteSpace::Pre);
         assert!(off.layout.scroll_width > off.layout.content_rect.w);
         assert_eq!(off.layout.scroll_height, off.layout.content_rect.h);
         let wrapped = doc
@@ -8928,15 +10560,15 @@ mod tests {
             .get_node(doc.get_element_by_id("default").unwrap())
             .unwrap();
         assert_eq!(
-            default.style.background_color,
+            default.style.background.background_color,
             crate::types::Color::rgb(255, 255, 255)
         );
-        assert_eq!(default.style.color, crate::types::Color::rgb(0, 0, 0));
+        assert_eq!(default.style.text.color, crate::types::Color::rgb(0, 0, 0));
         let authored = doc
             .get_node(doc.get_element_by_id("authored").unwrap())
             .unwrap();
-        assert_eq!(authored.style.background_color.a, 0);
-        assert_eq!(authored.style.color, crate::types::Color::rgb(255, 0, 0));
+        assert_eq!(authored.style.background.background_color.a, 0);
+        assert_eq!(authored.style.text.color, crate::types::Color::rgb(255, 0, 0));
     }
 
     #[test]
@@ -9212,7 +10844,7 @@ mod tests {
             assert_eq!(doc.layout_generation, generation + 1);
             assert_eq!(doc.get_node(go).unwrap().layout.border_rect.w, 160.0);
             assert_eq!(
-                doc.get_node(go).unwrap().style.background_color,
+                doc.get_node(go).unwrap().style.background.background_color,
                 crate::Color::rgb(255, 0, 0)
             );
         }
@@ -9229,8 +10861,8 @@ mod tests {
             let doc = view.document().unwrap();
             let node = doc.get_node(go).unwrap();
             assert_eq!(node.layout.border_rect.w, 160.0);
-            assert_eq!(node.style.color, crate::Color::rgb(0, 128, 0));
-            assert_eq!(node.style.background_color, crate::Color::rgb(255, 0, 0));
+            assert_eq!(node.style.text.color, crate::Color::rgb(0, 128, 0));
+            assert_eq!(node.style.background.background_color, crate::Color::rgb(255, 0, 0));
         }
         view.handle_key(
             HtmlEventType::KeyUp,
@@ -9245,7 +10877,7 @@ mod tests {
         let doc = view.document().unwrap();
         assert_eq!(doc.get_node(go).unwrap().layout.border_rect.w, 100.0);
         assert_eq!(
-            doc.get_node(go).unwrap().style.background_color,
+            doc.get_node(go).unwrap().style.background.background_color,
             crate::Color::rgb(0, 0, 255)
         );
     }
@@ -9687,8 +11319,8 @@ mod tests {
             }
             view.paint_into(&mut target, 0, 0, 1.0);
             let doc = view.document().unwrap();
-            assert_eq!(doc.get_node(host).unwrap().style.background_color, color);
-            assert_eq!(doc.get_node(edit).unwrap().style.color, color);
+            assert_eq!(doc.get_node(host).unwrap().style.background.background_color, color);
+            assert_eq!(doc.get_node(edit).unwrap().style.text.color, color);
         }
     }
 
@@ -9845,7 +11477,7 @@ mod tests {
         let mut engine = crate::layout::LayoutEngine::new();
         engine.layout(&mut doc, 360.0);
         assert_eq!(
-            doc.get_node(host).unwrap().style.color,
+            doc.get_node(host).unwrap().style.text.color,
             crate::Color::rgb(0, 0, 255)
         );
     }
@@ -10058,15 +11690,17 @@ mod tests {
             (observed[2].0.as_str(), observed[2].1, observed[2].2),
             ("pointerout", a, b)
         );
+        // Pointer boundary events precede the compatibility mouse ones
+        // (Pointer Events, Blink): pointerout, pointerover, mouseout, mouseover.
         assert_eq!(
             (observed[3].0.as_str(), observed[3].1, observed[3].2),
-            ("mouseout", a, b)
+            ("pointerover", b, a)
         );
         assert_eq!(
             (observed[4].0.as_str(), observed[4].1, observed[4].2),
-            ("pointerover", b, a)
+            ("mouseout", a, b)
         );
-        assert_eq!((observed[4].3, observed[4].4), (170.5, 30.25));
+        assert_eq!((observed[3].3, observed[3].4), (170.5, 30.25));
         drop(observed);
         view.handle_mouse_move(-1.0, -1.0);
         assert_eq!(view.document().unwrap().hovered_box, 0);
@@ -10243,8 +11877,8 @@ mod tests {
         let doc = view.document().unwrap();
         assert_eq!(doc.layout_generation, generation + 1);
         let node = doc.get_node(a).unwrap();
-        assert_eq!(node.style.outline_color, crate::Color::rgb(255, 0, 0));
-        assert_eq!(node.style.background_color, crate::Color::rgb(0, 0, 255));
+        assert_eq!(node.style.border.outline_color, crate::Color::rgb(255, 0, 0));
+        assert_eq!(node.style.background.background_color, crate::Color::rgb(0, 0, 255));
         assert!((node.layout.border_rect.w - 120.0).abs() < 0.1);
     }
 
@@ -10602,8 +12236,19 @@ mod tests {
     #[test]
     fn streamed_canvas_idle_does_not_redraw_unchanged_head_or_poll_css_too_soon() {
         let mut view = BrowserView::new(160.0, 100.0, PageLoadOptions::default());
-        view.feed_streaming_chunk("about:canvas", "<html><head><style>html{background:#123}head{display:block}</style>Invisible text");
+        // Text after </style> implicitly opens a body; keep this genuinely
+        // head-only so its canvas may publish without admitting body geometry.
+        view.feed_streaming_chunk("about:canvas", "<html><head><style>html{background:#123}head{display:block}</style>");
         assert!(view.drive_headless_idle());
+        // Establish the ready-canvas precondition before testing idle polling:
+        // inline CSS parses on a worker, so its completion can race the first tick.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while view.stream_canvas_color != Some(crate::Color::rgb(17,34,51)) {
+            assert!(Instant::now() < deadline, "ready inline CSS must publish its canvas");
+            view.last_stream_frame_update = Some(Instant::now() - STREAM_PROGRESS_INTERVAL);
+            view.drive_headless_idle();
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let generation = view.active_doc().unwrap().layout_generation;
         let (tx, rx) = mpsc::channel();
         let frame = view.stream_frame.as_mut().unwrap();
@@ -11043,9 +12688,9 @@ mod tests {
         );
         let document = view.document().unwrap();
         let tab = document.get_node(tab_id).unwrap();
-        assert_eq!(tab.style.background_color.r, 0);
-        assert_eq!(tab.style.background_color.g, 96);
-        assert_eq!(tab.style.background_color.b, 223);
+        assert_eq!(tab.style.background.background_color.r, 0);
+        assert_eq!(tab.style.background.background_color.g, 96);
+        assert_eq!(tab.style.background.background_color.b, 223);
     }
 
     #[test]
@@ -11498,6 +13143,57 @@ mod tests {
     }
 
     #[test]
+    fn inner_bidi_ellipsis_scroll_updates_visibility_without_relayout() {
+        use crate::renderer::display_list::PaintCmd;
+        for scale in [1, 2] {
+            let mut view = BrowserView::new(400.0, 160.0, PageLoadOptions::default());
+            view.renderer = crate::Renderer::from_font_system(
+                crate::layout::inline_layout::cache_test_font_system(false));
+            view.attach_document(crate::browser::BrowserDocument::new(crate::parse_html(
+                "<!doctype html><body style='margin:0;background:white;font:16px/24px Rune Cache Fixture'>\
+                 <div id=pane style='width:78px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis'>\
+                 abc&#x5d0;&#x5d1;&#x5d2;&#x5d3;&#x5d4;&#x5d5;123456789</div></body>")));
+            let mut target = Pixmap::new(400 * scale, 160 * scale).unwrap();
+            view.paint_into(&mut target, 0, 0, scale as f32);
+            let initial_pixels = target.data().to_vec();
+            let masks = |view: &BrowserView| {
+                view.renderer.retained_display_list().expect("retained paint").commands.iter()
+                    .filter_map(|command| match command {
+                        PaintCmd::PushGlyphPaint { paint } => paint.text_visibility.clone(),
+                        _ => None,
+                    }).collect::<Vec<_>>()
+            };
+            let initial_masks = masks(&view);
+            assert!(!initial_masks.is_empty(), "initial bidi overflow requires source visibility");
+            let doc = view.document().unwrap();
+            let pane = doc.get_element_by_id("pane").unwrap();
+            let end = doc.element_scroll_width(pane) - doc.client_width(pane);
+            let generation = doc.layout_generation;
+            assert!(end > 25.0);
+            drop(doc);
+            for left in [25.0, end, 0.0] {
+                assert!(view.scroll_element_to_with_options(pane, crate::dom::api::ScrollToOptions {
+                    left: Some(left), behavior: crate::dom::api::ScrollBehavior::Instant,
+                    ..Default::default()
+                }));
+                view.paint_into(&mut target, 0, 0, scale as f32);
+                let doc = view.document().unwrap();
+                assert_eq!(doc.layout_generation, generation, "inner scroll must not relayout");
+                assert_eq!((doc.scroll_x, doc.scroll_y), (0.0, 0.0));
+                drop(doc);
+                if left == 0.0 {
+                    assert_eq!(masks(&view), initial_masks);
+                    assert_eq!(target.data(), initial_pixels, "DPR={scale}: returning to start restores pixels");
+                } else if left == end {
+                    assert!(masks(&view).is_empty(), "no ellipsis mask once the line end is visible");
+                } else {
+                    assert_ne!(masks(&view), initial_masks, "inner scroll must replace stale source ranges");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn cssom_viewport_element_scroll_survives_paint_and_wakes_smooth_frames() {
         for quirks in [false, true] {
             let mut view = BrowserView::new(400.0, 300.0, PageLoadOptions::default());
@@ -11901,7 +13597,7 @@ mod tests {
         let node = frame.doc.get_box_by_id_mut(id).unwrap();
         node.style = std::sync::Arc::new({
             let mut style = node.style.as_ref().clone();
-            style.width = crate::types::CssLength::Px(80.0);
+            style.box_.width = crate::types::CssLength::Px(80.0);
             style
         });
         crate::css::cascade::mark_layout_subtree_dirty(&mut frame.doc.root);
@@ -12256,7 +13952,7 @@ mod tests {
         view.update_streamed_frame_before_paint();
         let frame = view.stream_frame.as_ref().unwrap();
         let ready = frame.doc.get_node(frame.doc.get_element_by_id("ready").unwrap()).unwrap();
-        assert_eq!(ready.style.color, crate::Color::rgb(255, 0, 0));
+        assert_eq!(ready.style.text.color, crate::Color::rgb(255, 0, 0));
         assert!(!frame.has_pending_style_or_resource_commit());
     }
 
@@ -12380,7 +14076,7 @@ mod tests {
             node.image_data_width = 2; node.image_data_height = 2;
             node.animated_image = Some(crate::html::AnimatedImage {
                 intrinsic_width: 2, intrinsic_height: 2, width: 2, height: 2,
-                frames, source_bytes: None, fully_decoded: true, pending_decode: None,
+                frames, source_bytes: None, fully_decoded: true, pending_decode: None, _live: Default::default(),
             });
         }
         let mut pixels = Pixmap::new(1100, 240).unwrap();
@@ -12447,7 +14143,7 @@ mod tests {
                         view.handle_key(HtmlEventType::KeyDown, 35, None, false, false, false, false);
                     }
                     if control_case == 1 {
-                        assert_eq!(view.active_doc().unwrap().get_node(edit).unwrap().style.color,
+                        assert_eq!(view.active_doc().unwrap().get_node(edit).unwrap().style.text.color,
                             crate::Color::rgb(255, 0, 0));
                     }
                     view.paint_into(&mut pixels, 0, 0, scale);
@@ -12470,7 +14166,7 @@ mod tests {
                             else { view.update_streamed_frame_before_paint() };
                         assert!(redraw);
                         if control_case == 1 && step == 0 {
-                            assert_eq!(view.active_doc().unwrap().get_node(edit).unwrap().style.color,
+                            assert_eq!(view.active_doc().unwrap().get_node(edit).unwrap().style.text.color,
                                 crate::Color::rgb(0, 0, 0), "placeholder selector must genuinely transition");
                         }
                         assert!(!view.renderer.display_list_dirty_for_test(),
@@ -13390,7 +15086,7 @@ mod tests {
         assert!(!view.loading && !view.html_parse_backlog);
         let doc = view.active_doc().unwrap();
         let icon = doc.get_element_by_id("icon").unwrap();
-        assert_eq!(doc.get_node(icon).unwrap().svg_document.as_ref().unwrap()
+        assert_eq!(doc.get_node(icon).unwrap().svg_document.as_deref().unwrap()
             .root.children[0].children.len(), 1);
         assert!(doc.get_element_by_id("tail").is_some());
     }
@@ -13520,9 +15216,9 @@ mod tests {
         let doc = view.document().unwrap();
         let first = doc.get_node(doc.get_element_by_id("first").unwrap()).unwrap();
         let second = doc.get_node(doc.get_element_by_id("second").unwrap()).unwrap();
-        assert_eq!(first.style.display, crate::types::Display::Block);
-        assert_eq!(first.style.color, crate::Color::rgb(255, 0, 0));
-        assert_eq!(first.style.background_color, crate::Color::rgb(255, 0, 0));
+        assert_eq!(first.style.box_.display, crate::types::Display::Block);
+        assert_eq!(first.style.text.color, crate::Color::rgb(255, 0, 0));
+        assert_eq!(first.style.background.background_color, crate::Color::rgb(255, 0, 0));
         assert_eq!(first.layout.content_rect.h, 40.0);
         assert_eq!(second.layout.content_rect.h, 40.0);
         assert_eq!(first.layout.content_rect.y, 0.0);
@@ -13672,8 +15368,8 @@ mod tests {
             assert!(doc.layout_generation > 0);
             let first = doc.get_node(doc.get_element_by_id("first").unwrap()).unwrap();
             let second = doc.get_node(doc.get_element_by_id("second").unwrap()).unwrap();
-            assert_eq!(first.style.display, crate::types::Display::Block);
-            assert_eq!(second.style.display, crate::types::Display::Block);
+            assert_eq!(first.style.box_.display, crate::types::Display::Block);
+            assert_eq!(second.style.box_.display, crate::types::Display::Block);
             assert!(first.layout.content_rect.h > 0.0);
             assert!(second.layout.border_rect.y >= first.layout.border_rect.y + first.layout.border_rect.h);
             drop(doc);
@@ -13697,7 +15393,7 @@ mod tests {
         assert!(view.layout_active(), "later pending CSS must not re-arm the first-body gate");
         assert!(view.document().unwrap().layout_generation > generation);
         let doc = view.document().unwrap();
-        assert_eq!(doc.get_node(doc.get_element_by_id("first").unwrap()).unwrap().style.display,
+        assert_eq!(doc.get_node(doc.get_element_by_id("first").unwrap()).unwrap().style.box_.display,
             crate::types::Display::Block);
         drop(doc);
         assert!(view.stream_frame.as_ref().unwrap().doc.pending_stylesheets.is_some());
@@ -14020,7 +15716,7 @@ mod tests {
             let doc = view.document().unwrap();
             for (index, name) in ["about", "links"].iter().enumerate() {
                 let node = doc.get_node(doc.get_element_by_id(name).unwrap()).unwrap();
-                assert_eq!(node.style.color, if index == selected { Color::WHITE } else { Color::rgb(119,119,119) });
+                assert_eq!(node.style.text.color, if index == selected { Color::WHITE } else { Color::rgb(119,119,119) });
                 let sample = pixels.pixel(positions[index].2 as u32, positions[index].3 as u32).unwrap();
                 if index == selected {
                     assert_eq!((sample.red(), sample.green(), sample.blue()), (51,68,102));
@@ -14183,5 +15879,193 @@ mod tests {
             resolve_browser_target("next", "", "https://example.test/dir/page.html"),
             "https://example.test/dir/next"
         );
+    }
+}
+
+#[cfg(test)]
+mod saved_page_frame_survey {
+    use super::*;
+
+    fn median(mut times: Vec<u128>) -> (u128, u128) {
+        times.sort();
+        (times[times.len() / 2], times[times.len() - 1])
+    }
+
+    /// Idle, scroll and resize frame costs on a served saved page, as the browser
+    /// drives them: the input call itself, then `poll`, then paint. With
+    /// `pause`, the phases repeat after `animation: none` on that selector.
+    fn survey_page(page: &str, pause: Option<&str>) {
+        let (width, height) = (1280.0, 800.0);
+        let mut view = BrowserView::new(width, height, PageLoadOptions::default());
+        assert!(view.load_until_ready(format!("http://localhost/websites/{page}"), Duration::from_secs(30)));
+        // The embedding browser takes each navigation as it records history.
+        view.take_document_navigation();
+        let mut target = Pixmap::new(width as u32, height as u32).unwrap();
+        let frame = |view: &mut BrowserView, target: &mut Pixmap| {
+            let started = Instant::now();
+            view.poll();
+            let polled = started.elapsed().as_micros();
+            view.paint_into(target, 0, 0, 1.0);
+            (polled, started.elapsed().as_micros() - polled)
+        };
+        for _ in 0..150 {
+            frame(&mut view, &mut target);
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        let phases = [("idle", 0), ("scroll", 1), ("resize", 2)];
+        let paused = [("paused idle", 0), ("paused scroll", 1), ("paused resize", 2)];
+        for (index, (label, action)) in phases.iter().chain(pause.map_or(&[][..], |_| &paused[..])).enumerate() {
+            if index == 3 && let Some(selector) = pause {
+                let mut doc = view.document_mut().unwrap();
+                let node = doc.query_selector(selector).unwrap();
+                doc.set_style_property(node, "animation", "none");
+                drop(doc);
+                for _ in 0..30 {
+                    frame(&mut view, &mut target);
+                    std::thread::sleep(Duration::from_millis(16));
+                }
+            }
+            let (mut inputs, mut polls, mut paints) = (Vec::new(), Vec::new(), Vec::new());
+            let filters_before = crate::renderer::display_list_replay::completed_filter_work();
+            for step in 0..60 {
+                std::thread::sleep(Duration::from_millis(16));
+                let started = Instant::now();
+                match action {
+                    1 => { view.scroll_by(0.0, if step < 30 { 40.0 } else { -40.0 }); }
+                    2 => {
+                        view.resize(width - (step % 2) as f32 * 40.0, height);
+                        // A window's surface follows its size.
+                        target = Pixmap::new(view.width as u32, height as u32).unwrap();
+                    }
+                    _ => {}
+                }
+                inputs.push(started.elapsed().as_micros());
+                let (poll, paint) = frame(&mut view, &mut target);
+                polls.push(poll);
+                paints.push(paint);
+            }
+            let (input, input_max) = median(inputs);
+            let (poll, poll_max) = median(polls);
+            let (paint, paint_max) = median(paints);
+            let filters = crate::renderer::display_list_replay::completed_filter_work();
+            println!("{page} {label}: input median {input} us (max {input_max}), poll median {poll} us (max {poll_max}), \
+                paint median {paint} us (max {paint_max}); filter runs {}, filter cache hits {}",
+                filters[0] - filters_before[0], filters[1] - filters_before[1]);
+            if *action == 0 {
+                println!("{page} {label} reuse: {}", view.page_reuse_diagnostic(1.0));
+            }
+            if *action == 2 {
+                // Why resizes leave the cheap lanes, outside the timed frames.
+                crate::profile::enable();
+                for step in 0..4 {
+                    let previous = (view.width, height);
+                    let current = (width - (step % 2) as f32 * 40.0, height);
+                    if let Some(frame) = view.stream_frame.as_ref() {
+                        println!("{page} {label} before {current:?}: owner refusal {:?}",
+                            frame.resize_owner_styles_refusal(frame.has_geometry_preparation()));
+                        fn dirty_paths(node: &crate::types::WebCore, path: &mut Vec<String>, out: &mut Vec<String>) {
+                            path.push(format!("{}.{}[{:?}{}]", node.tag,
+                                node.attributes.get("class").map_or(String::new(), |c| c.chars().take(24).collect()),
+                                node.used_display(), if node.has_dirty_layout_descendant { " d" } else { "" }));
+                            if node.layout.layout_dirty && out.len() < 3 {
+                                out.push(path[path.len().saturating_sub(7)..].join(" > "));
+                            }
+                            for child in &node.children { dirty_paths(child, path, out); }
+                            path.pop();
+                        }
+                        let mut paths = Vec::new();
+                        dirty_paths(&frame.doc.root, &mut Vec::new(), &mut paths);
+                        println!("{page} {label} layout-dirty paths: {paths:#?}");
+                    }
+                    view.resize(current.0, current.1);
+                    if let Some(doc) = view.document() {
+                        println!("{page} {label} {previous:?}->{current:?}: style_dirty {}, flipped rules {:?}, variable refusal {:?}",
+                            doc.style_dirty, doc.stylesheet.flipped_media_rules(previous, current).map(|rules| rules.len()),
+                            crate::css::media_flip_variables_refusal(&doc, previous, current));
+                        // The share `variable_flip_is_local` weighs, on a copy.
+                        let mut probe = crate::Document::clone(&doc);
+                        let marking = crate::css::cascade_incremental::mark_media_flip_subjects(&mut probe, previous, current);
+                        let (mut dirty, mut elements) = (0usize, 0usize);
+                        crate::Document::walk_all(&probe.root, &mut |node| if node.is_element() {
+                            elements += 1;
+                            dirty += usize::from(node.cascade_dirty);
+                        });
+                        println!("{page} {label} {previous:?}->{current:?}: flip marking {marking:?}, restyles {dirty} of {elements} elements");
+                    }
+                    target = Pixmap::new(view.width as u32, height as u32).unwrap();
+                    frame(&mut view, &mut target);
+                }
+                let mut reasons = std::collections::BTreeMap::<String, usize>::new();
+                for rejection in crate::profile::snapshot().rejections {
+                    *reasons.entry(format!("{}: {}", rejection.stage, rejection.reason)).or_default() += 1;
+                }
+                crate::profile::disable();
+                println!("{page} {label} rejections: {reasons:?}");
+                view.resize(width, height);
+                target = Pixmap::new(width as u32, height as u32).unwrap();
+                frame(&mut view, &mut target);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires http://localhost/websites/webex.html; diagnostic"]
+    fn webex_idle_scroll_resize_frames() {
+        survey_page("webex.html", Some(".cmp-cx-hero__logo-track"));
+    }
+
+    #[test]
+    #[ignore = "requires http://localhost/websites/yahoofinance.html; diagnostic"]
+    fn yahoo_idle_scroll_resize_frames() {
+        survey_page("yahoofinance.html", None);
+    }
+
+    #[test]
+    #[ignore = "requires http://localhost/websites/apnews.htm; diagnostic"]
+    fn apnews_idle_scroll_resize_frames() {
+        survey_page("apnews.htm", None);
+    }
+
+    /// Resizes a page for 20 seconds so a sampler can attribute the resize work.
+    #[test]
+    #[ignore = "requires http://localhost/websites/webex.html; diagnostic"]
+    fn webex_resize_sampling_target() {
+        resize_sampling_target("webex.html");
+    }
+
+    #[test]
+    #[ignore = "requires http://localhost/websites/apnews.htm; diagnostic"]
+    fn apnews_resize_sampling_target() {
+        resize_sampling_target("apnews.htm");
+    }
+
+    #[test]
+    #[ignore = "requires http://localhost/websites/yahoofinance.html; diagnostic"]
+    fn yahoo_resize_sampling_target() {
+        resize_sampling_target("yahoofinance.html");
+    }
+
+    fn resize_sampling_target(page: &str) {
+        let (width, height) = (1280.0, 800.0);
+        let mut view = BrowserView::new(width, height, PageLoadOptions::default());
+        assert!(view.load_until_ready(format!("http://localhost/websites/{page}"), Duration::from_secs(30)));
+        view.take_document_navigation();
+        let mut target = Pixmap::new(width as u32, height as u32).unwrap();
+        for _ in 0..150 {
+            view.poll();
+            view.paint_into(&mut target, 0, 0, 1.0);
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        println!("resizing");
+        let started = Instant::now();
+        let mut step = 0;
+        while started.elapsed() < Duration::from_secs(20) {
+            view.resize(width - (step % 2) as f32 * 40.0, height);
+            target = Pixmap::new(view.width as u32, height as u32).unwrap();
+            view.poll();
+            view.paint_into(&mut target, 0, 0, 1.0);
+            step += 1;
+        }
+        println!("resized {step} times");
     }
 }

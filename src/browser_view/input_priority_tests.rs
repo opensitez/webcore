@@ -146,7 +146,7 @@ fn visible_input_priority_defers_optional_gif_then_catches_up() {
     node.image_data_height = 2;
     node.animated_image = Some(crate::html::AnimatedImage {
         intrinsic_width: 2, intrinsic_height: 2, width: 2, height: 2,
-        frames, source_bytes: None, fully_decoded: true, pending_decode: None,
+        frames, source_bytes: None, fully_decoded: true, pending_decode: None, _live: Default::default(),
     });
     view.renderer.invalidate_display_list();
     view.paint_into(&mut pixels, 0, 0, 1.0);
@@ -167,4 +167,44 @@ fn visible_input_priority_defers_optional_gif_then_catches_up() {
     view.last_stream_frame_update = None;
     view.drive_headless_idle();
     assert_eq!(view.active_doc().unwrap().get_node(id).unwrap().image_data.as_ref().unwrap().as_ref(), second.as_ref());
+}
+
+
+/// A wheel transaction keeps its first target while the pointer stays put,
+/// even after scrolling brings another element under the pointer.
+#[test]
+fn wheel_transaction_latches_target_until_pointer_moves() {
+    let handle = crate::browser::BrowserDocument::new(crate::parse_html(
+        "<body style='margin:0'><div id=a style='height:100px'>A</div><div id=b style='height:2000px'>B</div></body>",
+    ));
+    let mut view = BrowserView::new(200.0, 200.0, PageLoadOptions::default());
+    view.attach_document(handle.clone());
+    let mut pixels = Pixmap::new(200, 200).unwrap();
+    view.paint_into(&mut pixels, 0, 0, 1.0);
+    let (a, b) = {
+        let doc = handle.read();
+        (doc.get_element_by_id("a").unwrap(), doc.get_element_by_id("b").unwrap())
+    };
+    let target_is = |view: &BrowserView, id: u32| {
+        let target = view.wheel_transaction.unwrap().target.unwrap();
+        let doc = handle.read();
+        target == id || doc.arena.is_ancestor_of(crate::dom::arena::NodeId(id), crate::dom::arena::NodeId(target))
+    };
+    view.handle_mouse_move(50.0, 50.0);
+    assert!(view.handle_wheel(0.0, 120.0));
+    assert!(target_is(&view, a));
+    view.paint_into(&mut pixels, 0, 0, 1.0);
+    assert!(handle.read().scroll_y > 0.0);
+    assert!(view.handle_wheel(0.0, 10.0));
+    assert!(target_is(&view, a), "same transaction keeps the first target");
+    let generation = handle.read().layout_generation;
+    view.active_doc_mut().unwrap().set_attribute(b, "style", "height:2100px");
+    view.queue_interaction_layout();
+    view.paint_into(&mut pixels, 0, 0, 1.0);
+    assert_ne!(handle.read().layout_generation, generation, "the mutation relaid out");
+    assert!(view.handle_wheel(0.0, 10.0));
+    assert!(target_is(&view, a), "a layout change does not end the transaction");
+    view.handle_mouse_move(50.0, 60.0);
+    assert!(view.handle_wheel(0.0, 10.0));
+    assert!(target_is(&view, b), "pointer movement starts a new transaction");
 }

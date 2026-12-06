@@ -33,136 +33,69 @@ pub(super) fn color_swatch(val: &str) -> String {
     }
 }
 
-/// Collect one node_id per rendered line in the DOM tree.
-/// Must exactly match the line output order of `build_dom_tree_html`.
-pub(super) fn collect_dom_node_ids(
-    node: &crate::WebCore,
-    out: &mut Vec<u32>,
-    depth: usize,
-    max_depth: usize,
-) {
-    if depth > max_depth {
-        return;
-    }
-    if node.tag == "#text" {
-        return;
-    }
-    if matches!(node.style.display, crate::types::Display::None) {
-        return;
-    }
-    let has_children = node
-        .children
-        .iter()
-        .any(|c| c.tag != "#text" && !matches!(c.style.display, crate::types::Display::None));
-    out.push(node.node_id); // opening tag
-    for child in &node.children {
-        collect_dom_node_ids(child, out, depth + 1, max_depth);
-    }
-    if has_children {
-        out.push(node.node_id); // closing tag → same node
-    }
+#[path = "inspector_panel.rs"]
+mod panel;
+pub(super) use panel::{InspectorAction, InspectorPanel};
+
+pub(super) fn inspector_command_allowed(command: &str) -> bool {
+    if command.len() > 32768 { return false; }
+    serde_json::from_str::<serde_json::Value>(command).ok()
+        .and_then(|value| value.get("cmd").and_then(|cmd| cmd.as_str()).map(str::to_owned))
+        .is_some_and(|cmd| matches!(cmd.as_str(), "find" | "inspect" | "computed" | "html" | "rules"
+            | "setstyle" | "setattr" | "dom-tree" | "scroll-metrics" | "client-rects" | "resource-states" | "profile"))
 }
 
-/// Build DOM tree HTML. Returns (html_string, selected_line_index).
-pub(super) fn build_dom_tree_html(
-    root: &crate::WebCore,
-    selected_nid: u32,
-) -> (String, Option<usize>) {
-    let mut html = String::new();
-    let mut line_count = 0usize;
-    let mut selected_line: Option<usize> = None;
+pub(super) fn paint_inspector_highlight(doc: &Document, selected: u32, target: &mut Pixmap, top: f32, scale: f32) {
+    let Some(node) = doc.get_box_by_id(selected) else { return; };
+    let Some(bounds) = doc.get_bounding_client_rect(selected) else { return; };
+    let border = node.layout.border_rect;
+    if border.w <= 0.0 || border.h <= 0.0 || bounds.w <= 0.0 || bounds.h <= 0.0 { return; }
+    let sx = bounds.w / border.w;
+    let sy = bounds.h / border.h;
+    let map = |r: crate::Rect| crate::Rect::new(bounds.x + (r.x - border.x) * sx,
+        bounds.y + (r.y - border.y) * sy, r.w * sx, r.h * sy);
+    crate::renderer::draw_inspect_box_overlay([map(node.layout.margin_rect), bounds,
+        map(node.layout.padding_rect), map(node.layout.content_rect)], target, 0.0, -top, scale);
+}
 
-    fn walk(
-        node: &crate::WebCore,
-        html: &mut String,
-        depth: usize,
-        selected_nid: u32,
-        line: &mut usize,
-        sel_line: &mut Option<usize>,
-    ) {
-        if node.tag == "#text" {
-            return;
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    #[test]
+    fn inspector_console_only_accepts_bounded_dom_css_commands() {
+        for command in [r#"{"cmd":"find","selector":"h1"}"#, r#"{"cmd":"setattr","selector":"h1","name":"title","value":"example"}"#] {
+            assert!(inspector_command_allowed(command));
         }
-        if matches!(node.style.display, crate::types::Display::None) {
-            return;
+        for command in [r#"{"cmd":"quit"}"#, r#"{"cmd":"navigate","url":"https://example.test/"}"#,
+            r#"{"cmd":"browser-ui","action":"type"}"#, "document.body", "{}", "null"] {
+            assert!(!inspector_command_allowed(command));
         }
-        if depth > 20 {
-            return;
-        }
-
-        let indent = depth * 14;
-        let is_selected = selected_nid != 0 && node.node_id == selected_nid;
-        if is_selected {
-            *sel_line = Some(*line);
-        }
-
-        let bg = if is_selected {
-            "background:#264f78;"
-        } else {
-            ""
-        };
-        let id = node
-            .attributes
-            .get("id")
-            .map(|v| {
-                format!(
-                    " <span style='color:#d7ba7d'>id=\"{}\"</span>",
-                    escape_html(v)
-                )
-            })
-            .unwrap_or_default();
-        let cls = node
-            .attributes
-            .get("class")
-            .map(|v| {
-                format!(
-                    " <span style='color:#9cdcfe'>class=\"{}\"</span>",
-                    escape_html(&v.split_whitespace().take(4).collect::<Vec<_>>().join(" "))
-                )
-            })
-            .unwrap_or_default();
-
-        let has_children = node
-            .children
-            .iter()
-            .any(|c| c.tag != "#text" && !matches!(c.style.display, crate::types::Display::None));
-        let arrow = if has_children { "▼ " } else { "  " };
-
-        html.push_str(&format!(
-            "<div style='padding:1px 2px 1px {}px;white-space:nowrap;overflow:hidden;line-height:16px;\
-             font:11px monospace;cursor:pointer;{bg}'>\
-             <span style='color:#888'>{arrow}</span>\
-             <span style='color:#569cd6'>&lt;{}</span>{id}{cls}<span style='color:#569cd6'>&gt;</span>\
-             </div>\n",
-            indent, escape_html(&node.tag)
-        ));
-        *line += 1;
-
-        for child in &node.children {
-            walk(child, html, depth + 1, selected_nid, line, sel_line);
-        }
-
-        // Closing tag for elements with children
-        if has_children {
-            html.push_str(&format!(
-                "<div style='padding:1px 2px 1px {}px;line-height:16px;font:11px monospace;color:#569cd6'>\
-                 &lt;/{}&gt;</div>\n",
-                indent, escape_html(&node.tag)
-            ));
-            *line += 1;
-        }
+        assert!(!inspector_command_allowed(&" ".repeat(32769)));
     }
 
-    walk(
-        root,
-        &mut html,
-        0,
-        selected_nid,
-        &mut line_count,
-        &mut selected_line,
-    );
-
-    (html, selected_line)
+    #[test]
+    fn inspector_highlight_tracks_cssom_scroll_transform_and_dpr_without_mutation() {
+        let mut renderer = Renderer::new_streaming_fonts();
+        let mut doc = renderer.load_html_vp("<div id='target' style='position:absolute;left:40px;top:100px;width:50px;height:30px;transform:translate(20px,10px)'></div>", 400.0, 400.0);
+        let selected = doc.get_element_by_id("target").unwrap();
+        doc.scroll_y = 25.0;
+        let bounds = doc.get_bounding_client_rect(selected).unwrap();
+        let before = doc.get_attribute(selected, "style");
+        let generation = doc.layout_generation;
+        for scale in [1.0, 2.0] {
+            let mut pixels = Pixmap::new((400.0 * scale) as u32, (400.0 * scale) as u32).unwrap();
+            pixels.fill(tiny_skia::Color::WHITE);
+            paint_inspector_highlight(&doc, selected, &mut pixels, 40.0, scale);
+            let x = ((bounds.x + bounds.w / 2.0) * scale) as u32;
+            let y = ((bounds.y + bounds.h / 2.0 + 40.0) * scale) as u32;
+            let offset = (y * pixels.width() + x) as usize * 4;
+            assert_ne!(&pixels.data()[offset..offset+4], &[255,255,255,255]);
+            assert_eq!(&pixels.data()[0..4], &[255,255,255,255]);
+        }
+        assert_eq!(doc.layout_generation, generation);
+        assert_eq!(doc.get_attribute(selected, "style"), before);
+    }
 }
 
 pub(super) fn build_inspect_panel_html(
@@ -194,9 +127,10 @@ pub(super) fn build_inspect_panel_html(
         r#"<html><head><style>
         body {{ background: #1e1e1e; color: #d4d4d4; font: 11px -apple-system, sans-serif; padding: 0; margin: 0; }}
         .panel {{ padding: 6px 10px; }}
-        .elem-bar {{ background: #2d2d30; padding: 6px 10px; border-bottom: 1px solid #3e3e42;
+        .elem-bar {{ position:sticky;top:0;z-index:2;height:28px;box-sizing:border-box;background: #2d2d30; padding: 6px 10px; border-bottom: 1px solid #3e3e42;
                      font: 12px monospace; white-space: nowrap; overflow: hidden; }}
-        .tab-bar {{ display: flex; background: #252526; border-bottom: 1px solid #3e3e42; font-size: 11px; }}
+        .tab-bar {{ position:sticky;top:28px;z-index:2;height:28px;display: flex; background: #252526; border-bottom: 1px solid #3e3e42; font-size: 11px; }}
+        .tab-bar>div {{flex:1;min-width:0;padding:6px 2px!important;text-align:center;white-space:nowrap;font-size:10px}}
         .tag {{ color: #569cd6; }}
         .id {{ color: #d7ba7d; }}
         .cls {{ color: #9cdcfe; }}
@@ -252,12 +186,12 @@ pub(super) fn build_inspect_panel_html(
     // ── Tab bar ──
     html.push_str(&format!(
         "<div class='tab-bar'>\
-         <div style='{}'>Styles</div>\
-         <div style='{}'>Computed</div>\
-         <div style='{}'>Box Model</div>\
-         <div style='{}'>DOM</div>\
-         <div style='{}'>Layout</div>\
-         <div style='{}'>Attrs</div>\
+         <div id='inspect-tab-0' style='{}'>Styles</div>\
+         <div id='inspect-tab-1' style='{}'>Computed</div>\
+         <div id='inspect-tab-2' style='{}'>Box Model</div>\
+         <div id='inspect-tab-3' style='{}'>DOM</div>\
+         <div id='inspect-tab-4' style='{}'>Layout</div>\
+         <div id='inspect-tab-5' style='{}'>Attrs</div>\
          </div>",
         tab_style(0),
         tab_style(1),
@@ -268,16 +202,29 @@ pub(super) fn build_inspect_panel_html(
     ));
 
     html.push_str("<div class='panel'>");
+    html.push_str("<style>button,input{font:11px monospace;box-sizing:border-box}button{color:#ddd;background:#333;border:1px solid #555;padding:3px;cursor:pointer}input{color:#eee;background:#181818;border:1px solid #666;padding:4px}</style>");
 
     match active_tab {
         0 => {
             // ── Styles tab: matched CSS rules ──
+            let style = node.attributes.get("style").map(|value| value.as_str()).unwrap_or("");
+            let (normal, important) = crate::css::parser::parse_declarations_important(style);
+            let mut inline = normal.iter().map(|(name, value)| (name, value.clone()))
+                .chain(important.iter().map(|(name, value)| (name, format!("{value} !important"))))
+                .collect::<Vec<_>>();
+            inline.sort_by(|a,b| a.0.cmp(b.0));
+            html.push_str("<div class='rule-block'><div class='sel'>element.style</div>");
+            for (index, (name, value)) in inline.iter().enumerate() {
+                html.push_str(&format!("<div class='decl' id='inspect-declaration-inline-{index}' data-edit-name=\"{}\" data-edit-value=\"{}\"><span class='prop'>{}</span>: {}<span class='val'>{}</span>;</div>",
+                    escape_html(name), escape_html(value), escape_html(name), color_swatch(value), escape_html(value)));
+            }
+            html.push_str("</div>");
             if !node.matched_rules.is_empty() {
                 let mut seen_props: std::collections::HashSet<String> =
                     std::collections::HashSet::new();
                 let mut rules_rev: Vec<_> = node.matched_rules.iter().collect();
                 rules_rev.reverse();
-                for rule in &rules_rev {
+                for (rule_index, rule) in rules_rev.iter().enumerate() {
                     html.push_str("<div class='rule-block'>");
                     let src_label = if rule.source == "ua" {
                         " (user agent)"
@@ -288,10 +235,7 @@ pub(super) fn build_inspect_panel_html(
                         "<div><span class='sel'>{}</span> <span class='rule-src'>sp:{}{}</span></div>",
                         escape_html(&rule.selector), rule.specificity, src_label
                     ));
-                    for (prop, val) in &rule.declarations {
-                        if prop.starts_with("--") {
-                            continue;
-                        }
+                    for (declaration_index, (prop, val)) in rule.declarations.iter().enumerate() {
                         let overridden = seen_props.contains(prop);
                         let cls = if overridden {
                             "decl overridden"
@@ -300,8 +244,8 @@ pub(super) fn build_inspect_panel_html(
                         };
                         let swatch = color_swatch(val);
                         html.push_str(&format!(
-                            "<div class='{cls}'><span class='prop'>{prop}</span>: {swatch}<span class='val'>{}</span>;</div>",
-                            escape_html(val)
+                            "<div class='{cls}' id='inspect-declaration-{rule_index}-{declaration_index}' data-edit-name=\"{}\" data-edit-value=\"{}\" title='Edit element.style override'><span class='prop'>{}</span>: {swatch}<span class='val'>{}</span>;</div>",
+                            escape_html(prop), escape_html(val), escape_html(prop), escape_html(val)
                         ));
                     }
                     html.push_str("</div>");
@@ -317,44 +261,44 @@ pub(super) fn build_inspect_panel_html(
         }
         1 => {
             // ── Computed tab ──
-            let bg = s.background_color;
+            let bg = s.background.background_color;
             let bg_str = if bg.a > 0 {
                 format!("#{:02x}{:02x}{:02x}", bg.r, bg.g, bg.b)
             } else {
                 "transparent".into()
             };
             let props: Vec<(&str, String)> = vec![
-                ("display", format!("{:?}", s.display)),
-                ("position", format!("{:?}", s.position)),
-                ("float", format!("{:?}", s.float)),
-                ("box-sizing", format!("{:?}", s.box_sizing)),
-                ("width", format!("{:?}", s.width)),
-                ("height", format!("{:?}", s.height)),
-                ("min-width", format!("{:?}", s.min_width)),
-                ("max-width", format!("{:?}", s.max_width)),
+                ("display", format!("{:?}", s.box_.display)),
+                ("position", format!("{:?}", s.box_.position)),
+                ("float", format!("{:?}", s.box_.float)),
+                ("box-sizing", format!("{:?}", s.box_.box_sizing)),
+                ("width", format!("{:?}", s.box_.width)),
+                ("height", format!("{:?}", s.box_.height)),
+                ("min-width", format!("{:?}", s.box_.min_width)),
+                ("max-width", format!("{:?}", s.box_.max_width)),
                 (
                     "overflow",
-                    format!("{:?} / {:?}", s.overflow_x, s.overflow_y),
+                    format!("{:?} / {:?}", s.box_.overflow_x, s.box_.overflow_y),
                 ),
-                ("flex-direction", format!("{:?}", s.flex_direction)),
-                ("flex-wrap", format!("{:?}", s.flex_wrap)),
+                ("flex-direction", format!("{:?}", s.layout.flex_direction)),
+                ("flex-wrap", format!("{:?}", s.layout.flex_wrap)),
                 (
                     "flex",
-                    format!("{} {} {:?}", s.flex_grow, s.flex_shrink, s.flex_basis),
+                    format!("{} {} {:?}", s.layout.flex_grow, s.layout.flex_shrink, s.layout.flex_basis),
                 ),
-                ("align-items", format!("{:?}", s.align_items)),
-                ("align-self", format!("{:?}", s.align_self)),
-                ("justify-content", format!("{:?}", s.justify_content)),
-                ("vertical-align", format!("{:?}", s.vertical_align)),
-                ("text-align", format!("{:?}", s.text_align)),
+                ("align-items", format!("{:?}", s.layout.align_items)),
+                ("align-self", format!("{:?}", s.layout.align_self)),
+                ("justify-content", format!("{:?}", s.layout.justify_content)),
+                ("vertical-align", format!("{:?}", s.box_.vertical_align)),
+                ("text-align", format!("{:?}", s.text.text_align)),
                 ("font-size", format!("{:.1}px", s.font_size_px(16.0, 16.0))),
-                ("line-height", format!("{:?}", s.line_height)),
+                ("line-height", format!("{:?}", s.font.line_height)),
                 (
                     "color",
-                    format!("#{:02x}{:02x}{:02x}", s.color.r, s.color.g, s.color.b),
+                    format!("#{:02x}{:02x}{:02x}", s.text.color.r, s.text.color.g, s.text.color.b),
                 ),
                 ("background", bg_str),
-                ("z-index", format!("{}", s.z_index)),
+                ("z-index", format!("{}", s.box_.z_index)),
             ];
             for (name, val) in &props {
                 html.push_str(&format!(
@@ -366,7 +310,7 @@ pub(super) fn build_inspect_panel_html(
                 .children
                 .iter()
                 .filter(|c| {
-                    c.tag != "#text" && !matches!(c.style.display, crate::types::Display::None)
+                    c.tag != "#text" && !matches!(c.style.box_.display, crate::types::Display::None)
                 })
                 .collect();
             if !elem_children.is_empty() {
@@ -392,7 +336,7 @@ pub(super) fn build_inspect_panel_html(
                         "<div class='dom-node'><span class='tag'>{}</span><span class='id'>{}</span><span class='cls'>{}</span> \
                          <span style='color:#666'>{:?} {:.0}x{:.0}</span></div>",
                         escape_html(&child.tag), escape_html(&cid), escape_html(&ccls),
-                        child.style.display, child.layout.content_rect.w, child.layout.content_rect.h
+                        child.style.box_.display, child.layout.content_rect.w, child.layout.content_rect.h
                     ));
                 }
                 html.push_str("</div>");
@@ -539,7 +483,7 @@ pub(super) fn build_inspect_panel_html(
                             "<div class='dom-node'><span class='tag'>{}</span><span class='id'>{}</span><span class='cls'>{}</span>\
                              <span style='color:#555'> {:?} {:.0}x{:.0} ({} children)</span></div>",
                             escape_html(&child.tag), escape_html(&cid), escape_html(&ccls),
-                            child.style.display, child.layout.content_rect.w, child.layout.content_rect.h,
+                            child.style.box_.display, child.layout.content_rect.w, child.layout.content_rect.h,
                             n_kids
                         ));
                     }
@@ -636,15 +580,15 @@ pub(super) fn build_inspect_panel_html(
             } else {
                 let mut attrs: Vec<_> = node.attributes.iter().collect();
                 attrs.sort_by_key(|(k, _)| k.as_str());
-                for (k, v) in &attrs {
+                for (index, (k, v)) in attrs.iter().enumerate() {
                     let swatch = if k.as_str() == "style" || k.contains("color") {
                         color_swatch(v)
                     } else {
                         String::new()
                     };
                     html.push_str(&format!(
-                        "<div class='computed-row'><span class='prop'>{}</span>{}<span class='val' style='word-break:break-all'>{}</span></div>",
-                        escape_html(k), swatch, escape_html(v)
+                        "<div class='computed-row' id='inspect-attribute-{index}' data-edit-name=\"{}\" data-edit-value=\"{}\" data-edit-attribute='true'><span class='prop'>{}</span>{}<span class='val' style='word-break:break-all'>{}</span></div>",
+                        escape_html(k), escape_html(v), escape_html(k), swatch, escape_html(v)
                     ));
                 }
             }

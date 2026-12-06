@@ -303,6 +303,8 @@ fn fixture_with_extra(scale: f32, extra: &str) -> Box<BrowserView> {
 
 #[test]
 fn readiness_image_presence_idle_decisions_four_walks_to_two_exact() {
+    // A live image anywhere opens the presence gate, so the walks run.
+    let _live = crate::images::LiveAnimatedImage::default();
     let view = fixture(1.0);
     let frame = view.stream_frame.as_ref().unwrap();
     crate::Document::take_animated_presence_visits_for_test();
@@ -768,8 +770,10 @@ const RESIZE_REUSE_HTML: &str = "<!doctype html><style>body{margin:0;background:
     #left{width:50%;height:20px;background:red}\
     #fixed{position:fixed;right:2px;top:2px;width:5px;height:5px;background:blue}\
     #late{display:block;width:8px;height:8px}</style>\
-    <body><div id=left></div><div id=fixed></div><img id=late width=8 height=8>\
+    <body><div id=left></div><div id=fixed></div><img id=late src='memory:resize-reuse-late' width=8 height=8>\
     <input id=control type=checkbox></body>";
+
+const RESIZE_REUSE_LATE_URL: &str = "memory:resize-reuse-late";
 
 fn resize_reuse_pixels(scale: f32) -> Pixmap {
     Pixmap::new((120.0 * scale) as u32 + 12, (64.0 * scale) as u32 + 12).unwrap()
@@ -787,18 +791,28 @@ fn resize_reuse_view(width: f32, scale: f32) -> Box<BrowserView> {
     view.renderer = Renderer::from_font_system(
         crate::layout::inline_layout::cache_test_font_system(false));
     view.stream_frame = Some(EngineFrame::empty(width, 64.0));
+    // The authored source resolves from the decoded cache, so the ordinary
+    // request path installs the pixels without a fetch.
+    let mut green = Pixmap::new(8, 8).unwrap();
+    green.fill(tiny_skia::Color::from_rgba8(0, 180, 0, 255));
+    let pixels = Arc::new(green.data().to_vec());
+    let loader = move |_: &str| Ok(crate::html::DecodedImage::Raster(pixels.clone(), 8, 8));
+    assert!(crate::cached_decoded_image_result(RESIZE_REUSE_LATE_URL, Some(&loader)).is_ok());
     let base = "https://resize-reuse.test/";
     view.stream_frame.as_mut().unwrap().start_streaming(base);
     view.feed_streaming_chunk(base, RESIZE_REUSE_HTML);
     let frame = view.stream_frame.as_mut().unwrap();
     frame.finish_loading();
     frame.set_device_pixel_ratio(scale);
-    let id = frame.doc.get_element_by_id("late").unwrap();
-    resize_reuse_image(frame.doc.find_webcore_mut(id).unwrap(),
-        tiny_skia::Color::from_rgba8(0, 180, 0, 255));
     view.update_streamed_frame_before_paint();
+    let frame = view.stream_frame.as_ref().unwrap();
+    let late = frame.doc.find_webcore(frame.doc.get_element_by_id("late").unwrap()).unwrap();
+    assert!(late.image_data.is_some() && !late.image_load_failed, "late image pixels missing");
+    assert_eq!(frame.doc.images_in_flight.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(frame.doc.pending_images.is_none());
     view.paint_into(&mut resize_reuse_pixels(scale), 3, 4, scale);
-    assert!(view.completed_viewport_paint.is_some());
+    assert!(view.completed_viewport_paint.is_some(),
+        "pre-resize publication missing: {}", view.page_reuse_diagnostic(scale));
     view
 }
 
@@ -929,7 +943,7 @@ fn completed_viewport_prepared_resize_rejects_access_source_font_and_input() {
             7 => {
                 let doc = &mut view.stream_frame.as_mut().unwrap().doc;
                 let id = doc.get_element_by_id("left").unwrap();
-                Arc::make_mut(&mut doc.find_webcore_mut(id).unwrap().style).width = crate::types::CssLength::Px(117.0);
+                Arc::make_mut(&mut doc.find_webcore_mut(id).unwrap().style).box_.width = crate::types::CssLength::Px(117.0);
             }
             8 => { view.stream_frame.as_mut().unwrap().doc.root.layout.content_rect.w += 1.0; }
             _ => {

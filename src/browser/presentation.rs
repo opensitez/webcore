@@ -23,7 +23,7 @@ pub(super) fn video_is_unobstructed(node: &WebCore, video_id: u32, video_rect: R
     else {
         return false;
     };
-    if node.style.has_transform() || node.style.opacity < 1.0 {
+    if node.style.has_transform() || node.style.effects.opacity < 1.0 {
         return false;
     }
     node.children.iter().all(|child| {
@@ -83,10 +83,10 @@ pub(super) fn composited_video_candidate(
         || video.media_paused
         || video.attributes.contains_key("controls")
         || video.style.has_transform()
-        || video.style.opacity < 1.0
-        || !matches!(video.style.object_fit, ObjectFit::Fill | ObjectFit::Cover)
-        || video.style.object_position_x != CssLength::Percent(50.0)
-        || video.style.object_position_y != CssLength::Percent(50.0)
+        || video.style.effects.opacity < 1.0
+        || !matches!(video.style.box_.object_fit, ObjectFit::Fill | ObjectFit::Cover)
+        || video.style.box_.object_position_x != CssLength::Percent(50.0)
+        || video.style.box_.object_position_y != CssLength::Percent(50.0)
     {
         return None;
     }
@@ -94,7 +94,7 @@ pub(super) fn composited_video_candidate(
     let surface = crate::gpu::RgbaSurface::new(pixels.clone(), video.image_data_width, video.image_data_height)
         .ok()?.with_presentation_size(Some((video.image_width, video.image_height)));
     let mut frame = surface.layer_frame([rect.x, rect.y + chrome_height, rect.w, rect.h]);
-    frame.cover = video.style.object_fit == ObjectFit::Cover;
+    frame.cover = video.style.box_.object_fit == ObjectFit::Cover;
     frame.corner_radius = 4.0;
     Some((
         video.node_id,
@@ -124,10 +124,10 @@ mod video_discovery_tests {
         video.image_data_height = 4;
         video.image_data = Some(Arc::new(vec![255; 4 * 4 * 4]));
         let style = Arc::make_mut(&mut video.style);
-        style.opacity = 1.0;
-        style.object_fit = ObjectFit::Fill;
-        style.object_position_x = CssLength::Percent(50.0);
-        style.object_position_y = CssLength::Percent(50.0);
+        style.effects.opacity = 1.0;
+        style.box_.object_fit = ObjectFit::Fill;
+        style.box_.object_position_x = CssLength::Percent(50.0);
+        style.box_.object_position_y = CssLength::Percent(50.0);
         let id = video.node_id;
         doc.root.children.push(video);
         let (candidate_id, frame) = composited_video_candidate(&doc, 320.0, 180.0, 40.0).unwrap();
@@ -135,7 +135,7 @@ mod video_discovery_tests {
         assert_eq!((frame.x, frame.y, frame.width, frame.height), (0.0, 40.0, 320.0, 180.0));
         assert!(Arc::ptr_eq(&frame.rgba, doc.root.children[0].image_data.as_ref().unwrap()));
         doc.root.children[0].image_width = 8;
-        Arc::make_mut(&mut doc.root.children[0].style).object_fit = ObjectFit::Cover;
+        Arc::make_mut(&mut doc.root.children[0].style).box_.object_fit = ObjectFit::Cover;
         let (_, scaled) = composited_video_candidate(&doc, 320.0, 180.0, 40.0).unwrap();
         assert_eq!((scaled.source_width, scaled.source_height), (4, 4));
         assert_eq!(scaled.presentation_size, Some((8, 4)));

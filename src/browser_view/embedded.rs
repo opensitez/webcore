@@ -53,13 +53,38 @@ pub(super) struct EmbeddedView {
     sandbox: Option<String>,
     pub(super) dirty: bool,
     pub(super) scale: f32,
+    /// The frame element's effective zoom (`frame_viewport`).
+    pub(super) zoom: f32,
     pub(super) published_paint: Option<super::CompletedViewportPaint>,
     pub(super) published_pixels: std::sync::Weak<Vec<u8>>,
     count: Arc<std::sync::atomic::AtomicUsize>,
     pub(super) load_event_pending: bool,
     pub(super) visible: bool,
+    /// An `<object>` owner: its load outcome, read from
+    /// `DocumentResponse::load_failed`, decides document vs fallback.
+    object_response: Option<Arc<std::sync::Mutex<crate::loading::DocumentResponse>>>,
+    /// The object's current source failed; the view stays as a marker so a
+    /// changed `data` loads again (HTML §4.8.7).
+    object_failed: bool,
     pixels: usize,
     pixel_budget: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl EmbeddedView {
+    /// The scale the child document paints at for a parent `scale`.
+    pub(super) fn paint_scale(&self, scale: f32) -> f32 { scale * self.zoom }
+}
+
+/// css-viewport-1 §5: the one place a frame element's zoom reaches its
+/// document. The child lays out in its own CSS pixels (the content box over
+/// the effective zoom), paints at the device scale times the zoom
+/// (`EmbeddedView::paint_scale`), and hit points divide by it. Returns the
+/// viewport width, height and the zoom.
+pub(super) fn frame_viewport(node: &WebCore) -> (f32, f32, f32) {
+    let zoom = crate::css::zoom::effective(&node.style);
+    let zoom = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
+    let content = node.layout.content_rect;
+    ((content.w / zoom).max(1.0), (content.h / zoom).max(1.0), zoom)
 }
 
 impl Drop for EmbeddedView {
@@ -69,6 +94,16 @@ impl Drop for EmbeddedView {
         self.pixel_budget
             .fetch_sub(self.pixels, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// The canvas an embedded document paints over (css-color-adjust-1 §2.2):
+/// transparent, or opaque `Canvas` when the frame element's used color
+/// scheme differs from the embedded document element's.
+fn embedded_canvas_background(embedder_scheme: &str, child: &BrowserView) -> tiny_skia::Color {
+    let root_scheme = child.document().and_then(|doc| doc.document_element()
+        .and_then(|root| doc.get_computed_style(root).map(|style| style.text.color_scheme.clone())));
+    root_scheme.and_then(|root| crate::css::value_parse::embedded_canvas_color(embedder_scheme, &root))
+        .map_or(tiny_skia::Color::TRANSPARENT, |color| color.to_tiny_skia())
 }
 
 #[derive(Clone)]
@@ -81,11 +116,22 @@ struct Descriptor {
     height: f32,
     visible: bool,
     lazy: bool,
+    /// `[marginwidth, marginheight]` for the child's body (HTML §15.3.3).
+    margins: Option<[Option<u32>; 2]>,
+    /// An `<object>` owner (HTML §4.8.7), not an iframe/frame.
+    object: bool,
+}
+
+/// Elements that own a content navigable: iframe, frame, and an `<object>`
+/// whose data names a document (HTML §4.8.7), also after that load
+/// failed, so a changed `data` is seen and loads again.
+fn is_frame_owner(node: &WebCore) -> bool {
+    matches!(node.tag.as_str(), "iframe" | "frame") || node.nested_document_source().is_some()
 }
 
 fn embedded_box_visual_eligible(node: &WebCore) -> bool {
     node.used_display() != Display::None
-        && node.style.visibility
+        && node.style.text.visibility
         && node.layout.content_rect.w > 0.0
         && node.layout.content_rect.h > 0.0
 }
@@ -121,6 +167,7 @@ pub(super) struct EmptyEmbeddedDiscovery {
     root_id: u32,
     layout_generation: u64,
     streamed_html_len: usize,
+    viewport: [u32; 2],
 }
 
 pub(super) struct EmbeddedDiscovery {
@@ -132,9 +179,9 @@ pub(super) struct EmbeddedDiscovery {
 
 fn refresh_descriptor(doc: &Document, node: &WebCore, descriptor: &mut Descriptor,
     width: f32, height: f32) {
-    descriptor.width = node.layout.content_rect.w.max(1.0);
-    descriptor.height = node.layout.content_rect.h.max(1.0);
+    (descriptor.width, descriptor.height, _) = frame_viewport(node);
     descriptor.visible = embedded_visual_at(doc, node, width, height);
+    descriptor.margins = crate::html::container_frame_margins(node);
 }
 
 impl BrowserView {
@@ -172,6 +219,7 @@ impl BrowserView {
             load_id: self.load_id, root_address: &doc.root as *const WebCore as usize,
             root_id: doc.root.node_id, layout_generation: doc.layout_generation,
             streamed_html_len: self.streamed_html_len,
+            viewport: [self.width.to_bits(), self.height.to_bits()],
         };
         if discovery.key != key || discovery.base != doc.base_url || discovery.url != self.url
             || discovery.descriptors.len() > 64
@@ -183,7 +231,7 @@ impl BrowserView {
         // cached child.visible alone cannot authenticate an offscreen owner.
         discovery.descriptors.iter().all(|descriptor| {
             let Some(node) = doc.get_node(descriptor.id).filter(|node|
-                matches!(node.tag.as_str(), "iframe" | "frame")) else { return false; };
+                is_frame_owner(node)) else { return false; };
             let visible = embedded_visual_at(doc, node, self.width, self.height);
             let child = self.embedded_views.get(&descriptor.id);
             let pending = child.is_some_and(|child|
@@ -215,16 +263,17 @@ impl BrowserView {
         };
         // Shared BrowserDocument handles permit unflagged raw tree writes.
         // Only privately owned stream documents have a bounded invalidation path.
-        // Deferred visual dirtiness does not change membership; DOM/source writes
-        // still invalidate this cache through mutable access or streamed byte counts.
-        let empty_key = (self.stream_frame.is_some() && (self.embedded_visual_deferred
-            || (!doc.style_dirty && !doc.root.layout.layout_dirty && !doc.root.has_dirty_layout_descendant)))
+        // Pending style or layout does not change membership; DOM/source writes
+        // invalidate this cache through mutable access or streamed byte counts,
+        // and a committed layout or viewport change rescans.
+        let empty_key = self.stream_frame.is_some()
             .then_some(EmptyEmbeddedDiscovery {
                 load_id: self.load_id,
                 root_address: &doc.root as *const WebCore as usize,
                 root_id: doc.root.node_id,
                 layout_generation: doc.layout_generation,
                 streamed_html_len: self.streamed_html_len,
+                viewport: [self.width.to_bits(), self.height.to_bits()],
             });
         if empty_key.is_some() && empty_key == self.empty_embedded_discovery
             && self.embedded_views.is_empty()
@@ -239,8 +288,7 @@ impl BrowserView {
         let mut valid = true;
         if let Some(items) = descriptors.as_mut() {
             for item in items {
-                let Some(node) = doc.get_node(item.id).filter(|node|
-                    matches!(node.tag.as_str(), "iframe" | "frame")) else {
+                let Some(node) = doc.get_node(item.id).filter(|node| is_frame_owner(node)) else {
                     valid = false;
                     break;
                 };
@@ -258,7 +306,7 @@ impl BrowserView {
             // Projected slot copies can share IDs; indexed lookup must identify
             // precisely the same frame as discovery, never a different copy.
             if crate::types::is_projected_slot_subtree(node) { cacheable = false; }
-            if !matches!(node.tag.as_str(), "iframe" | "frame") {
+            if !is_frame_owner(node) {
                 return;
             }
             cacheable &= node.node_id != 0 && ids.insert(node.node_id)
@@ -269,6 +317,8 @@ impl BrowserView {
                 .filter(|_| node.tag == "iframe")
             {
                 Source::Inline(html.clone())
+            } else if let Some(data) = node.nested_document_source() {
+                Source::Url(resolve_browser_target(data, &base, &self.url))
             } else {
                 let url = node
                     .attributes
@@ -282,14 +332,16 @@ impl BrowserView {
                 id: node.node_id,
                 source: Arc::new(source),
                 name: node.attributes.get("name").cloned().unwrap_or_default(),
-                sandbox: node.attributes.get("sandbox").cloned(),
-                width: node.layout.content_rect.w.max(1.0),
-                height: node.layout.content_rect.h.max(1.0),
+                sandbox: node.attributes.get("sandbox").cloned().filter(|_| node.tag == "iframe"),
+                width: frame_viewport(node).0,
+                height: frame_viewport(node).1,
                 visible: embedded_visual_at(&doc, node, self.width, self.height),
                 lazy: node
                     .attributes
                     .get("loading")
                     .is_some_and(|value| value.eq_ignore_ascii_case("lazy")),
+                margins: crate::html::container_frame_margins(node),
+                object: node.tag == "object",
             });
         }); }
         drop(doc);
@@ -309,6 +361,7 @@ impl BrowserView {
             .retain(|id, _| descriptors.iter().any(|item| item.id == *id));
         let mut changed = false;
         let mut navigations = Vec::new();
+        let mut recovered_objects = Vec::new();
         descriptors.truncate(64);
         let count = descriptors.len();
         let start = self.embedded_poll_cursor % count.max(1);
@@ -340,6 +393,11 @@ impl BrowserView {
             options.request_body = None;
             options.request_content_type = None;
             options.embedding_ancestors.insert(0, origin.clone());
+            let object_response = descriptor.object.then(|| {
+                let response = Arc::new(std::sync::Mutex::new(crate::loading::DocumentResponse::default()));
+                options.document_response = Some(response.clone());
+                response
+            });
             let child = self.embedded_views.entry(descriptor.id).or_insert_with(|| {
                 let mut view = BrowserView::new(descriptor.width, descriptor.height, options);
                 view.renderer.set_canvas_background(tiny_skia::Color::TRANSPARENT);
@@ -354,11 +412,14 @@ impl BrowserView {
                     sandbox: None,
                     dirty: true,
                     scale: 0.0,
+                    zoom: 1.0,
                     published_paint: None,
                     published_pixels: std::sync::Weak::new(),
                     count: self.embedded_count.clone(),
                     load_event_pending: false,
                     visible,
+                    object_response,
+                    object_failed: false,
                     pixels: 0,
                     pixel_budget: self.embedded_pixels.clone(),
                 }
@@ -376,6 +437,18 @@ impl BrowserView {
                     || visible
                     || matches!(descriptor.source.as_ref(), Source::Inline(_)))
             {
+                if child.object_failed || child.object_response.is_some() {
+                    // A new `data` reruns the object algorithm: back to the
+                    // document path until this load's outcome is known.
+                    if let Some(response) = child.object_response.as_ref()
+                        && let Ok(mut response) = response.lock() {
+                        response.load_failed = false;
+                    }
+                    if child.object_failed {
+                        child.object_failed = false;
+                        recovered_objects.push(descriptor.id);
+                    }
+                }
                 child.sandbox = descriptor.sandbox;
                 child.view.embedded_sandbox =
                     SandboxRestrictions::inherited(self.embedded_sandbox, child.sandbox.as_deref());
@@ -410,6 +483,12 @@ impl BrowserView {
             if child.view.viewport_size() != (descriptor.width, descriptor.height) {
                 child.view.resize_embedded_view(descriptor.width, descriptor.height);
                 child.dirty = true;
+            }
+            // HTML §15.3.3: the frame's margins reach the child's body; a
+            // newly installed child document takes them here too.
+            if child.view.document().is_some_and(|doc| doc.container_frame_margins() != descriptor.margins)
+                && let Some(mut doc) = child.view.document_mut() {
+                child.dirty |= doc.set_container_frame_margins(descriptor.margins);
             }
             if child.view.settled_leaf_poll_can_be_skipped() {
                 #[cfg(test)]
@@ -450,6 +529,10 @@ impl BrowserView {
                 .append(&mut child.view.auxiliary_navigations);
         }
         self.embedded_poll_cursor = resume.unwrap_or((start + 1) % count.max(1));
+        for id in recovered_objects {
+            self.set_object_fallback(id, false);
+            changed = true;
+        }
         let loaded = self
             .embedded_views
             .iter_mut()
@@ -459,19 +542,40 @@ impl BrowserView {
                         !frame.doc.has_pending_async_inline_stylesheets())
                 {
                     child.load_event_pending = false;
-                    Some(id)
+                    // HTML §4.8.7 step "if the load failed (e.g. there was
+                    // an HTTP 404 error, there was a DNS error)": fire
+                    // `error` and show the fallback content. A non-2xx
+                    // response counts even with an HTML body. Iframes never
+                    // fall back, so only an object reads the outcome.
+                    let failed = child.object_response.as_ref()
+                        .is_some_and(|response| response.lock().is_ok_and(|response| response.load_failed));
+                    child.object_failed = failed;
+                    Some((id, child.object_response.is_some(), failed))
                 } else {
                     None
                 }
             })
             .collect::<Vec<_>>();
+        let mut failed_objects = Vec::new();
         if !loaded.is_empty() {
             if let Some(mut doc) = self.active_doc_mut() {
-                for id in loaded {
-                    let mut event = crate::dom::events::DomEvent::new("load", id);
-                    doc.dispatch_dom_event(&mut event);
+                for (id, object, failed) in loaded {
+                    if !object {
+                        let mut event = crate::dom::events::DomEvent::new("load", id);
+                        doc.dispatch_dom_event(&mut event);
+                        continue;
+                    }
+                    if failed { failed_objects.push(id); }
+                    // Object events are queued element tasks (DOM
+                    // manipulation task source, HTML §4.8.7).
+                    doc.queue_element_task(crate::types::task_queue::TaskSource::DomManipulation,
+                        id, if failed { "error" } else { "load" });
                 }
             }
+        }
+        for id in failed_objects {
+            self.set_object_fallback(id, true);
+            changed = true;
         }
         for navigation in navigations {
             if navigation.target.eq_ignore_ascii_case("_parent") {
@@ -482,6 +586,19 @@ impl BrowserView {
             changed = true;
         }
         changed
+    }
+
+    /// HTML §4.8.7: an `<object>` whose document failed shows its fallback
+    /// content (an ordinary element); a new `data` brings the navigable back.
+    fn set_object_fallback(&mut self, id: u32, failed: bool) {
+        if let Some(mut doc) = self.active_doc_mut()
+            && let Some(node) = doc.find_webcore_mut(id) {
+            node.image_load_failed = failed;
+            if failed { node.image_data = None; }
+            crate::css::cascade::mark_layout_subtree_dirty(node);
+        }
+        if let Some(frame) = self.stream_frame.as_mut() { frame.mark_layout_dirty(); }
+        self.stream_needs_layout = true;
     }
 
     fn settled_leaf_poll_can_be_skipped(&mut self) -> bool {
@@ -504,6 +621,7 @@ impl BrowserView {
             root_id: frame.doc.root.node_id,
             layout_generation: frame.doc.layout_generation,
             streamed_html_len: self.streamed_html_len,
+            viewport: [self.width.to_bits(), self.height.to_bits()],
         };
         if self.empty_embedded_discovery != Some(key) {
             return false;
@@ -806,6 +924,17 @@ impl BrowserView {
         }
     }
 
+    /// The effective response origin of the current rendered document.
+    fn embedded_svg_filter_origin(&self) -> Option<String> {
+        if self.embedded_sandbox.opaque_origin || (self.loading && !self.stream_paint_ready)
+            || self.active_doc().is_none()
+        {
+            return None;
+        }
+        let origin = reqwest::Url::parse(self.effective_origin_url()).ok()?.origin().ascii_serialization();
+        (origin != "null").then_some(origin)
+    }
+
     fn has_inherited_origin(&self) -> bool {
         reqwest::Url::parse(&self.url)
             .is_ok_and(|url| url.scheme() == "about" && matches!(url.path(), "blank" | "srcdoc"))
@@ -836,18 +965,22 @@ impl BrowserView {
                     .keys()
                     .filter_map(|&id| {
                         let node = doc.get_box_by_id(id)?;
+                        let (width, height, zoom) = frame_viewport(node);
                         Some((
                             id,
-                            node.layout.content_rect.w.max(1.0),
-                            node.layout.content_rect.h.max(1.0),
+                            (width, height, zoom),
                             embedded_visual_at(&doc, node, self.width, self.height),
+                            node.style.text.color_scheme.clone(),
                         ))
                     })
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        for (id, width, height, visible) in sizes {
+        for (id, (width, height, zoom), visible, embedder_scheme) in sizes {
             let child = self.embedded_views.get_mut(&id).unwrap();
+            if child.zoom != zoom { child.zoom = zoom; child.dirty = true; }
+            child.dirty |= child.view.renderer.set_canvas_background(
+                embedded_canvas_background(&embedder_scheme, &child.view));
             child.visible = visible && !self.embedded_visual_deferred;
             child.dirty |= child.view.set_embedded_visual_visibility(child.visible);
             if child.view.viewport_size() != (width, height) {
@@ -856,10 +989,13 @@ impl BrowserView {
             }
         }
         let mut updates = Vec::new();
+        let parent_scale = scale;
         for (&id, child) in &mut self.embedded_views {
-            if !child.visible {
+            // A failed object shows its fallback, not the error page.
+            if !child.visible || child.object_failed {
                 continue;
             }
+            let scale = child.paint_scale(parent_scale);
             let candidate = child.view.completed_viewport_stamp(scale).and_then(|stamp|
                 child.view.completed_viewport_current(stamp, super::CompletedViewportSource::Direct));
             if let Some(published) = child.published_paint {
@@ -922,19 +1058,18 @@ impl BrowserView {
             child.published_paint = child.view.completed_viewport_paint.filter(|proof|
                 proof.source == super::CompletedViewportSource::Direct);
             child.published_pixels = Arc::downgrade(&pixels);
-            updates.push((id, pixels, width, height));
+            updates.push((id, pixels, width, height, child.view.embedded_svg_filter_origin()));
             child.dirty = false;
             child.scale = scale;
         }
         if !updates.is_empty() {
+            let parent_origin = self.embedded_svg_filter_origin();
             if let Some(mut doc) = self.active_doc_mut() {
-                for (id, pixels, width, height) in updates {
+                for (id, pixels, width, height, origin) in updates {
                     if let Some(node) = doc.get_box_by_id_mut(id) {
-                        node.image_data = Some(pixels);
-                        node.image_data_width = width;
-                        node.image_data_height = height;
-                        node.image_width = width;
-                        node.image_height = height;
+                        let allows_svg_reference = parent_origin.as_ref().zip(origin.as_ref())
+                            .is_some_and(|(parent, child)| parent == child);
+                        node.publish_embedded_bitmap(pixels, width, height, allows_svg_reference);
                     }
                 }
             }
@@ -948,7 +1083,7 @@ impl BrowserView {
         }
         let id = {
             let doc = self.active_doc()?;
-            doc.element_from_point(x, y)?
+            doc.viewport_pointer_hit(x, y)?
         };
         self.embedded_at_target(x, y, id)
     }
@@ -961,20 +1096,8 @@ impl BrowserView {
     pub(super) fn embedded_at_target_in_document(&self, doc: &Document, x: f32, y: f32,
         id: u32) -> Option<(u32, f32, f32)> {
         let child = self.embedded_views.get(&id)?;
-        let node = doc.get_box_by_id(id)?;
-        let border = doc.get_bounding_client_rect(id)?;
-        let content = node.layout.content_rect;
-        let rect = Rect::new(
-            border.x + content.x - node.layout.border_rect.x,
-            border.y + content.y - node.layout.border_rect.y,
-            content.w,
-            content.h,
-        );
-        rect.contains(x, y).then_some((
-            id,
-            (x - rect.x).min(child.view.width),
-            (y - rect.y).min(child.view.height),
-        ))
+        let (x, y) = doc.embedded_frame_content_point(id, (x, y))?;
+        Some((id, x.min(child.view.width), y.min(child.view.height)))
     }
 
     /// Access a same-origin child DOM; sandbox without allow-same-origin has an opaque origin.
@@ -989,6 +1112,22 @@ impl BrowserView {
             return None;
         }
         child.view.document()
+    }
+}
+
+impl Document {
+    pub(crate) fn embedded_frame_content_point(&self, id: u32, (x, y): (f32, f32)) -> Option<(f32, f32)> {
+        let node = self.get_box_by_id(id)?;
+        let border = self.get_bounding_client_rect(id)?;
+        let content = node.layout.content_rect;
+        let rect = Rect::new(
+            border.x + content.x - node.layout.border_rect.x,
+            border.y + content.y - node.layout.border_rect.y,
+            content.w,
+            content.h,
+        );
+        let (_, _, zoom) = frame_viewport(node);
+        rect.contains(x, y).then_some(((x - rect.x) / zoom, (y - rect.y) / zoom))
     }
 }
 
@@ -1065,7 +1204,7 @@ mod tests {
                 let doc = view.document().unwrap();
                 doc.pointer_hit((x + doc.scroll_x, y + doc.scroll_y), 0)
                     .and_then(|target| doc.get_box_by_id(target))
-                    .map(|node| node.style.cursor).unwrap_or(CSSCursor::Auto)
+                    .map(|node| node.style.text.cursor).unwrap_or(CSSCursor::Auto)
             };
             let before = crate::dom::top_layer::pointer_hit_samples();
             assert_eq!(view.cursor_at(x, y), expected);
@@ -1095,6 +1234,30 @@ mod tests {
         let before = crate::dom::top_layer::pointer_hit_samples();
         assert!(view.embedded_at(250.0, 150.0).is_none());
         assert_eq!(crate::dom::top_layer::pointer_hit_samples() - before, 1);
+    }
+
+    /// A wheel transaction over an iframe routes every event into the child
+    /// from its latched target, without hit testing the parent again.
+    #[test]
+    fn wheel_transaction_over_iframe_routes_without_rehitting() {
+        let mut view = parent(
+            "<style>body{margin:0}iframe{border:0;width:120px;height:80px}</style>\
+            <iframe id=child srcdoc='<style>body{margin:0}</style><div style=height:600px></div>'></iframe>\
+            <div style='height:2000px'></div>",
+        );
+        let mut pixels = Pixmap::new(320, 200).unwrap();
+        view.paint_into(&mut pixels, 0, 0, 1.0);
+        let id = view.document().unwrap().get_element_by_id("child").unwrap();
+        view.handle_mouse_move(20.0, 20.0);
+        let child_scroll = |view: &BrowserView| view.embedded_views[&id].view.scroll_y();
+        assert!(view.handle_wheel(0.0, 40.0));
+        assert!(child_scroll(&view) > 0.0);
+        let scrolled = child_scroll(&view);
+        let before = crate::dom::top_layer::pointer_hit_samples();
+        assert!(view.handle_wheel(0.0, 40.0));
+        assert_eq!(crate::dom::top_layer::pointer_hit_samples() - before, 0);
+        assert!(child_scroll(&view) > scrolled);
+        assert_eq!(view.scroll_y(), 0.0);
     }
 
     #[test]
@@ -1549,7 +1712,7 @@ mod tests {
             let node = doc.get_node(doc.get_element_by_id("box").unwrap()).unwrap();
             assert_eq!(node.layout.content_rect.w, 73.0);
             assert_eq!(node.layout.content_rect.h, 21.0);
-            assert_eq!(node.style.color, crate::Color::rgb(255, 0, 0));
+            assert_eq!(node.style.text.color, crate::Color::rgb(255, 0, 0));
         }
         view.document_mut().unwrap().set_attribute(id, "style",
             "visibility:visible;width:100px;height:80px;border:0");
@@ -1973,7 +2136,7 @@ mod tests {
         {
             let doc = &mut view.stream_frame.as_mut().unwrap().doc;
             let node = doc.get_box_by_id_mut(id).unwrap();
-            Arc::make_mut(&mut node.style).visibility = false;
+            Arc::make_mut(&mut node.style).text.visibility = false;
             node.layout.content_rect.w = 120.0;
             node.layout.content_rect.h = 90.0;
         }
@@ -1985,7 +2148,7 @@ mod tests {
         {
             let doc = &mut view.stream_frame.as_mut().unwrap().doc;
             let node = doc.get_box_by_id_mut(id).unwrap();
-            Arc::make_mut(&mut node.style).visibility = true;
+            Arc::make_mut(&mut node.style).text.visibility = true;
         }
         view.update_embedded_views();
         assert!(view.embedded_views[&id].visible);
@@ -2457,7 +2620,7 @@ mod tests {
     }
 
     #[test]
-    fn embedded_empty_discovery_skips_idle_scans_and_rechecks_layout_and_style() {
+    fn embedded_empty_discovery_skips_idle_and_pending_style_scans_and_rechecks_layout_and_viewport() {
         let mut view = empty_discovery_parent("<body><div id=slot>Ready</div></body>");
         // Returning the fixture can move its inline EngineFrame/root. Validate
         // at the final location before measuring unchanged idle polls.
@@ -2470,10 +2633,15 @@ mod tests {
         view.stream_frame.as_mut().unwrap().doc.layout_generation += 1;
         view.update_embedded_views();
         assert_eq!(view.embedded_discovery_scans, scans + 1);
+        // Pending style and layout, as between streamed chunks, keep membership.
         view.stream_frame.as_mut().unwrap().doc.style_dirty = true;
+        view.stream_frame.as_mut().unwrap().doc.root.layout.layout_dirty = true;
+        for _ in 0..32 { view.update_embedded_views(); }
+        assert_eq!(view.embedded_discovery_scans, scans + 1);
+        assert!(view.empty_embedded_discovery.is_some());
+        view.width += 10.0;
         view.update_embedded_views();
         assert_eq!(view.embedded_discovery_scans, scans + 2);
-        assert!(view.empty_embedded_discovery.is_none());
     }
 
     #[test]
@@ -2739,6 +2907,71 @@ mod tests {
         }
     }
 
+    /// css-color-adjust-1 §2.2: a light document in a dark-scheme frame
+    /// gets an opaque light `Canvas`; matching schemes keep it transparent.
+    /// The canvas is set only when it changes, so a second paint reuses the
+    /// published pixels.
+    #[test]
+    fn mismatched_color_scheme_frames_paint_an_opaque_canvas() {
+        for (frame_scheme, child_html, expected) in [
+            ("dark", "", [255, 255, 255, 255]),
+            ("dark", "<meta name=color-scheme content=dark>", [255, 0, 0, 255]),
+            ("normal", "", [255, 0, 0, 255]),
+        ] {
+            let mut view = parent(&format!("<body style='margin:0;background:red'><iframe id='child' \
+                style='width:80px;height:40px;border:0;color-scheme:{frame_scheme}' srcdoc=\"{child_html}\"></iframe></body>"));
+            let mut surface = Pixmap::new(320, 200).unwrap();
+            view.paint_into(&mut surface, 0, 0, 1.0);
+            let offset = (20 * 320 + 20) * 4;
+            assert_eq!(&surface.data()[offset..offset + 4], &expected, "{frame_scheme} {child_html}");
+            let id = view.document().unwrap().get_element_by_id("child").unwrap();
+            let pixels = view.document().unwrap().get_box_by_id(id).unwrap().image_data.clone().unwrap();
+            view.paint_into(&mut surface, 0, 0, 1.0);
+            let again = view.document().unwrap().get_box_by_id(id).unwrap().image_data.clone().unwrap();
+            assert!(Arc::ptr_eq(&pixels, &again), "unchanged canvas repainted the frame: {frame_scheme}");
+        }
+    }
+
+    /// HTML §15.3.3: an iframe's `marginwidth` sets its child document's
+    /// body margins, and changing it from the parent restyles the child.
+    #[test]
+    fn iframe_marginwidth_reaches_the_child_body_and_follows_changes() {
+        let mut view = parent("<body style='margin:0;background:red'><iframe id='child' marginwidth=40 \
+            style='width:120px;height:40px;border:0' srcdoc=\"<body style='background:blue'><div style='height:30px;background:lime'></div>\"></iframe></body>");
+        let mut surface = Pixmap::new(320, 200).unwrap();
+        let at = |surface: &Pixmap, x: usize| { let offset = (10 * 320 + x) * 4; surface.data()[offset..offset + 4].to_vec() };
+        view.paint_into(&mut surface, 0, 0, 1.0);
+        assert_eq!(at(&surface, 20), [0, 0, 255, 255], "inside the 40px margin");
+        assert_eq!(at(&surface, 60), [0, 255, 0, 255]);
+        let id = view.document().unwrap().get_element_by_id("child").unwrap();
+        view.document_mut().unwrap().set_attribute(id, "marginwidth", "0");
+        // The event loop's poll syncs the frames, as for any frame attribute.
+        view.poll();
+        view.paint_into(&mut surface, 0, 0, 1.0);
+        assert_eq!(at(&surface, 20), [0, 255, 0, 255], "the body follows the new marginwidth");
+    }
+
+    /// css-viewport-1 §5 (WPT `zoom/iframe-zoom.sub`): a frame under
+    /// `zoom: 2` lays its document out in the content box over the zoom,
+    /// paints it at twice the scale and maps hit points back.
+    #[test]
+    fn zoomed_frame_lays_out_unzoomed_and_paints_and_hits_zoomed() {
+        let mut view = parent("<body style='margin:0;background:red'><div style='zoom:2'><iframe id='child' \
+            style='display:block;width:100px;height:50px;border:0' srcdoc=\"<body style='margin:0;background:blue'>\
+            <div style='width:30px;height:20px;background:lime'></div>\"></iframe></div></body>");
+        let mut surface = Pixmap::new(320, 200).unwrap();
+        view.paint_into(&mut surface, 0, 0, 1.0);
+        let id = view.document().unwrap().get_element_by_id("child").unwrap();
+        let child = &view.embedded_views[&id];
+        assert_eq!(child.view.viewport_size(), (100.0, 50.0));
+        assert_eq!(child.scale, 2.0);
+        let at = |x: usize, y: usize| { let offset = (y * 320 + x) * 4; surface.data()[offset..offset + 4].to_vec() };
+        assert_eq!(at(55, 35), [0, 255, 0, 255], "30x20 CSS px paint as 60x40");
+        assert_eq!(at(65, 35), [0, 0, 255, 255]);
+        assert_eq!(at(150, 90), [0, 0, 255, 255], "the child fills the 200x100 box");
+        assert_eq!(view.embedded_at(50.0, 30.0), Some((id, 25.0, 15.0)));
+    }
+
     #[test]
     fn unsupported_extension_frame_stays_blank_and_parent_is_preserved() {
         let view = parent("<p id='parent'>Mail</p><iframe id='extension' src='chrome-extension://example/webclient-infield.html'></iframe>");
@@ -2797,6 +3030,41 @@ mod tests {
     }
 
     #[test]
+    fn iframe_srcdoc_root_line_height_is_document_local() {
+        use crate::types::CssLength;
+        let mut view = parent(r#"<!doctype html><html style='line-height:20px'>
+            <style>iframe { width:80px; height:60px }</style>
+            <p id=measure style='font-size:1rlh'>parent</p>
+            <iframe id=first srcdoc="<html style='line-height:30px'><p id=measure style='font-size:1rlh'>first"></iframe>
+            <iframe id=second srcdoc="<html style='line-height:40px'><p id=measure style='font-size:1rlh'>second"></iframe>
+        "#);
+        // Discovery can defer sibling srcdoc work to the next poll slice.
+        for _ in 0..8 {
+            if !view.embedded_work_deferred { break; }
+            view.update_embedded_views();
+        }
+        let (first, second) = {
+            let doc = view.document().unwrap();
+            (doc.get_element_by_id("first").unwrap(), doc.get_element_by_id("second").unwrap())
+        };
+        let size = |doc: &crate::Document| {
+            let id = doc.get_element_by_id("measure").unwrap();
+            doc.get_box_by_id(id).unwrap().style.font.font_size.clone()
+        };
+        let sizes = |view: &BrowserView| [
+            size(&view.document().unwrap()),
+            size(&view.embedded_document(first).unwrap()),
+            size(&view.embedded_document(second).unwrap()),
+        ];
+        assert_eq!(sizes(&view), [20.0, 30.0, 40.0].map(CssLength::Px));
+
+        view.document_mut().unwrap().set_attribute(first, "srcdoc",
+            "<html style='line-height:50px'><p id=measure style='font-size:1rlh'>replacement");
+        view.poll();
+        assert_eq!(sizes(&view), [20.0, 50.0, 40.0].map(CssLength::Px));
+    }
+
+    #[test]
     fn iframe_srcdoc_replaces_source_and_sandbox_controls_dom_access() {
         let mut view = parent(
             r#"<iframe id="child" sandbox src="https://unused.test/" srcdoc="&lt;p id='first'&gt;First&lt;/p&gt;"></iframe>"#,
@@ -2813,6 +3081,42 @@ mod tests {
         let child = view.embedded_document(id).unwrap();
         assert!(child.get_element_by_id("second").is_some());
         assert!(child.get_element_by_id("first").is_none());
+    }
+
+    #[test]
+    fn browser_view_embedded_bitmap_proof_follows_the_committed_svg_filter_origin() {
+        let mut view = parent(
+            "<iframe id=eligible width=80 height=60 srcdoc='<p>same origin</p>'></iframe>\
+             <iframe id=opaque width=80 height=60 sandbox srcdoc='<p>opaque</p>'></iframe>",
+        );
+        let (eligible, opaque) = {
+            let document = view.document().unwrap();
+            (document.get_element_by_id("eligible").unwrap(), document.get_element_by_id("opaque").unwrap())
+        };
+        poll_until(&mut view, |view| [eligible, opaque].iter().all(|id| view.embedded_views.contains_key(id)));
+        view.paint_embedded_surfaces(1.0);
+        {
+            let document = view.document().unwrap();
+            let clean = document.get_box_by_id(eligible).unwrap();
+            let restricted = document.get_box_by_id(opaque).unwrap();
+            assert!(clean.embedded_svg_reference_filter_allowed());
+            assert!(restricted.image_data.is_some());
+            assert!(!restricted.embedded_svg_reference_filter_allowed());
+        }
+
+        let mut document = view.document_mut().unwrap();
+        document.set_attribute(eligible, "sandbox", "");
+        document.set_attribute(eligible, "srcdoc", "<p id='replacement'>replacement</p>");
+        drop(document);
+        poll_until(&mut view, |view| view.embedded_views.get(&eligible).is_some_and(|child|
+            child.view.document().is_some_and(|document| document.get_element_by_id("replacement").is_some())));
+        assert!(view.embedded_views[&eligible].view.document()
+            .is_some_and(|document| document.get_element_by_id("replacement").is_some()));
+        view.paint_embedded_surfaces(1.0);
+        let document = view.document().unwrap();
+        let replacement = document.get_box_by_id(eligible).unwrap();
+        assert!(replacement.image_data.is_some());
+        assert!(!replacement.embedded_svg_reference_filter_allowed());
     }
 
     #[test]
@@ -2930,6 +3234,137 @@ mod tests {
         view.poll();
         view.poll();
         assert_eq!(loads.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    fn count_events(doc: &mut crate::Document, id: u32, event_type: &str) -> Arc<std::sync::atomic::AtomicUsize> {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = count.clone();
+        doc.add_event_listener(id, event_type, Box::new(move |_, _| {
+            observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }), Default::default());
+        count
+    }
+
+    fn poll_until(view: &mut BrowserView, mut done: impl FnMut(&mut BrowserView) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(view) && Instant::now() < deadline {
+            view.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Queued element tasks run on the following turns.
+        for _ in 0..3 { view.poll(); }
+    }
+
+    /// HTML §4.8.7: an `<object>` whose data is an HTML document gets a
+    /// content navigable, like an iframe: a replaced 300x150 box showing the
+    /// document, `load` at the object, fallback children not rendered.
+    #[test]
+    fn object_html_document_loads_into_a_nested_navigable() {
+        let page = std::env::temp_dir().join(format!("webcore-html-r1-object-{}.html", std::process::id()));
+        std::fs::write(&page, "<p id=inner>hi</p>").unwrap();
+        let mut doc = crate::parse_html(&format!("<body style='margin:0'><object id=o \
+            data='file://{}'><span id=fb>fallback</span></object>", page.display()));
+        let id = doc.get_element_by_id("o").unwrap();
+        let loads = count_events(&mut doc, id, "load");
+        let errors = count_events(&mut doc, id, "error");
+        let mut view = BrowserView::new(640.0, 400.0, Default::default());
+        view.attach_document(crate::browser::BrowserDocument::new(doc));
+        poll_until(&mut view, |_| loads.load(std::sync::atomic::Ordering::Relaxed) > 0);
+        assert_eq!(loads.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+        let child = view.embedded_views[&id].view.document().unwrap();
+        assert!(child.get_element_by_id("inner").is_some());
+        drop(child);
+        let doc = view.document().unwrap();
+        let node = doc.get_node(id).unwrap();
+        assert!(node.object_shows_document() && node.is_atomic_inline_replaced());
+        assert!(node.suppresses_rendered_children(), "fallback hidden while the document shows");
+        drop(doc);
+        let _ = std::fs::remove_file(&page);
+    }
+
+    /// HTML §4.8.7 "if the load failed": the object fires `error` and shows
+    /// its fallback content. An iframe with the same failing URL does not
+    /// fall back: it keeps its navigable and shows the page it got.
+    #[test]
+    fn object_document_failure_shows_fallback_and_fires_error() {
+        let missing = std::env::temp_dir().join("webcore-html-r1-no-such-dir/missing.html");
+        let url = format!("file://{}", missing.display());
+        let mut doc = crate::parse_html(&format!("<body style='margin:0'><object id=o data='{url}'>\
+            <span id=fb>fallback</span></object><iframe id=i src='{url}'></iframe>"));
+        let id = doc.get_element_by_id("o").unwrap();
+        let frame = doc.get_element_by_id("i").unwrap();
+        let loads = count_events(&mut doc, id, "load");
+        let errors = count_events(&mut doc, id, "error");
+        let frame_loads = count_events(&mut doc, frame, "load");
+        let mut view = BrowserView::new(640.0, 400.0, Default::default());
+        view.attach_document(crate::browser::BrowserDocument::new(doc));
+        poll_until(&mut view, |view| view.embedded_views.get(&id).is_some_and(|child| child.object_failed)
+            && frame_loads.load(std::sync::atomic::Ordering::Relaxed) > 0);
+        assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(loads.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(frame_loads.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let doc = view.document().unwrap();
+        let object = doc.get_node(id).unwrap();
+        assert!(object.resource_load_failed() && !object.is_atomic_inline_replaced());
+        assert!(!object.suppresses_rendered_children() && !object.rendered_children().is_empty(),
+            "the fallback renders");
+        assert!(doc.get_node(frame).unwrap().is_frame_like_replaced(), "the iframe does not fall back");
+        drop(doc);
+        assert!(view.embedded_views[&frame].view.document().is_some(), "the iframe shows a page");
+    }
+
+    #[test]
+    fn typed_svg_object_loads_its_own_document_resources() {
+        let dir = std::env::temp_dir().join(format!("webcore-svg-object-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let page = dir.join("resource.svg");
+        std::fs::write(&page, "<svg id='svg-root' xmlns='http://www.w3.org/2000/svg' width='40' height='40'><style>svg { background-image: url(fill.png) }</style></svg>").unwrap();
+        let mut tile = Pixmap::new(2, 2).unwrap();
+        tile.fill(tiny_skia::Color::from_rgba8(0, 0, 255, 255));
+        tile.save_png(dir.join("fill.png")).unwrap();
+        let markup = format!(
+            "<body style='margin:0;background:red'>
+             <object id=o width=40 height=40 style='position:absolute;left:40px;top:0' type='image/svg+xml' data='file://{}'></object>
+             <object id=missing type='image/svg+xml' data='file://{}'>Fallback</object>",
+            page.display(),
+            dir.join("missing.svg").display(),
+        );
+        let index = dir.join("index.html");
+        std::fs::write(&index, markup).unwrap();
+        let mut view = BrowserView::new(320.0, 200.0, Default::default());
+        view.navigate(format!("file://{}", index.display()));
+        poll_until(&mut view, |view| !view.loading && view.document().is_some_and(|doc|
+            doc.get_element_by_id("missing").is_some()));
+        let (object, missing) = {
+            let doc = view.document().unwrap();
+            (doc.get_element_by_id("o").unwrap(), doc.get_element_by_id("missing").unwrap())
+        };
+        let mut pixels = Pixmap::new(320, 200).unwrap();
+        poll_until(&mut view, |view| {
+            let missing_failed = view.document().is_some_and(|doc| {
+                doc.get_node(missing).is_some_and(|node| node.resource_load_failed())
+            });
+            view.paint_into(&mut pixels, 0, 0, 1.0);
+            missing_failed && pixels.pixel(60, 20).is_some_and(|pixel| pixel.blue() == 255)
+        });
+        let rgb = |x| {
+            let pixel = pixels.pixel(x, 20).unwrap();
+            [pixel.red(), pixel.green(), pixel.blue()]
+        };
+        let doc = view.document().unwrap();
+        let fallback = doc.get_node(missing).unwrap();
+        assert!(fallback.resource_load_failed() && !fallback.suppresses_rendered_children(),
+            "a missing SVG resource must show object fallback");
+        drop(doc);
+        let child = view.embedded_views[&object].view.document().unwrap();
+        let root = child.get_element_by_id("svg-root").unwrap();
+        assert_eq!(child.document_element(), Some(root));
+        assert!(child.get_node(root).unwrap().has_background_image(None),
+            "the SVG document must load its stylesheet resource");
+        assert_eq!(rgb(20), [255, 0, 0]);
+        assert_eq!(rgb(60), [0, 0, 255], "the object paints its document's CSS background");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
