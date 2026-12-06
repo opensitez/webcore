@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::canvas::{Canvas, Color, Font};
+    use crate::canvas::{Color, Font};
 
     #[test]
     fn browser_css_color_reaches_shared_canvas() {

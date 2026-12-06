@@ -36,6 +36,8 @@ pub fn apply_filter_op(pixmap: &mut Pixmap, op: &FilterOp) {
             blur: *blur,
             color: Color::rgba(color.r, color.g, color.b, color.a),
         },
+        // SVG filter references are resolved by the display list, not here.
+        FilterOp::Url(_) => return,
     };
     webcanvas::canvas::effects::apply_filter_op(pixmap, &converted);
 }
