@@ -126,6 +126,8 @@ fn collect_id_maps<'a>(
             id_to_text.insert(id.as_str(), collect_text(node));
         }
     }
+    // Deep documents stop at the shared depth limit (`stack_guard::MAX_TREE_DEPTH`).
+    let Some(_level) = crate::layout::stack_guard::enter(crate::layout::stack_guard::Pass::Accessibility) else { return; };
     for child in &node.children {
         collect_id_maps(child, id_to_nid, id_to_text);
     }
@@ -156,6 +158,7 @@ fn collect_label_maps<'a>(
             }
         }
     }
+    let Some(_level) = crate::layout::stack_guard::enter(crate::layout::stack_guard::Pass::Accessibility) else { return; };
     for child in &node.children {
         collect_label_maps(child, for_label_map, wrapped_label_map);
     }
@@ -166,6 +169,7 @@ fn collect_label_maps<'a>(
 #[cfg(feature = "accessibility")]
 fn collect_label_text(node: &WebCore) -> String {
     let mut s = node.text.trim().to_string();
+    let Some(_level) = crate::layout::stack_guard::enter(crate::layout::stack_guard::Pass::Accessibility) else { return s; };
     for child in &node.children {
         if matches!(
             child.tag.as_str(),
@@ -190,6 +194,7 @@ fn collect_label_text(node: &WebCore) -> String {
 /// Returns the raw pointer to the control so it can be used as a map key.
 #[cfg(feature = "accessibility")]
 fn find_labelable_descendant(node: &WebCore) -> Option<u32> {
+    let Some(_level) = crate::layout::stack_guard::enter(crate::layout::stack_guard::Pass::Accessibility) else { return None; };
     for child in &node.children {
         let tag = child.tag.as_str();
         let labelable = matches!(
@@ -641,11 +646,14 @@ fn walk(
     }
 
     // ── Children (skip display:none and aria-hidden subtrees) ─────────────────
+    // Past the shared depth limit (`stack_guard::MAX_TREE_DEPTH`) no children.
+    let descend = crate::layout::stack_guard::enter(crate::layout::stack_guard::Pass::Accessibility);
     let child_ids: Vec<NodeId> = node
         .children
         .iter()
         .filter(|c| {
-            !matches!(c.used_display(), Display::None)
+            descend.is_some()
+                && !matches!(c.used_display(), Display::None)
                 && c.style.visibility
                 && !c
                     .attributes
@@ -963,6 +971,7 @@ fn compute_name(
 #[cfg(feature = "accessibility")]
 fn collect_text(node: &WebCore) -> String {
     let mut s = node.text.trim().to_string();
+    let Some(_level) = crate::layout::stack_guard::enter(crate::layout::stack_guard::Pass::Accessibility) else { return s; };
     for child in &node.children {
         if !matches!(child.used_display(), Display::None) && child.style.visibility {
             let ct = collect_text(child);

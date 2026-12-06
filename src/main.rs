@@ -141,11 +141,13 @@ impl ApplicationHandler for App {
         let h = self.height;
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
+            let response = Arc::new(std::sync::Mutex::new(webcore::loading::DocumentResponse::default()));
             let (html, base) = if html.is_empty() && !base.is_empty() {
                 match webcore::loading::load_document_progressive(
                     &base,
                     &webcore::PageLoadOptions {
                         preview_interval_bytes: usize::MAX / 4,
+                        document_response: Some(response.clone()),
                         ..Default::default()
                     },
                     |_, _| {},
@@ -159,7 +161,10 @@ impl ApplicationHandler for App {
             } else {
                 (html, base)
             };
-            let doc = load_html_with_base(&html, &base, w, h);
+            let mut doc = load_html_with_base(&html, &base, w, h);
+            if let Some(language) = response.lock().ok().and_then(|response| response.content_language.clone()) {
+                doc.set_protocol_default_language(&language);
+            }
             let _ = tx.send(doc);
         });
         self.pending_doc = Some(rx);
@@ -343,7 +348,7 @@ impl ApplicationHandler for App {
         let mut needs_redraw = false;
         let mut has_pending = self.pending_doc.is_some();
         if let Some(doc) = self.doc.as_mut() {
-            if doc.editor.has_focus && doc.editor.blink_update() {
+            if doc.editor.has_focus && doc.caret_blink_update() {
                 needs_redraw = true;
             }
             // Poll for async resources that arrived from background threads.

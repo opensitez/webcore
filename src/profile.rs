@@ -62,6 +62,15 @@ pub enum Phase {
     CssHandoffPrepare,
     CssHandoffMerge,
     CssHandoffIndex,
+    CssHandoffAggregate,
+    CssHandoffVariables,
+    CssHandoffShadow,
+    CssFinalizeDefinitions,
+    CssIndexAuthenticate,
+    CssIndexRebuild,
+    CssRootVariableMatch,
+    CssRootVariableCapture,
+    CssRootVariableResolve,
     CssMathParse,
     ImageQueueWait,
     ImageFetch,
@@ -120,6 +129,8 @@ pub enum Phase {
     InlineTextCollect,
     GeometryFinalize,
     GeometryContainerQueries,
+    GeometryContainerQueriesReused,
+    GeometryContainerQueriesInterleaved,
     GeometryPrepareSnapshot,
     GeometryPrepareWorker,
     GeometryPrepareFontOwnerDbClone,
@@ -149,6 +160,14 @@ pub enum Phase {
     CascadePrepareCommit,
     CascadePrepareCancelBeforeInstall,
     CascadePrepareCancelAfterInstall,
+    SettledResizeRetired,
+    SettledResizeCascadeFailed,
+    SettledResizeGeometryBeginStale,
+    SettledResizeGeometryBeginUnsupported,
+    SettledResizeGeometryFailed,
+    SettledResizeCommitted,
+    SettledResizeCascadeCommitted,
+    SettledResizeCommitRejected,
     CascadePrepareCancelCursorPrepare,
     CascadePrepareCancelBetweenSteps,
     CascadePrepareCancelBeforeSend,
@@ -414,6 +433,15 @@ impl Phase {
         Self::CssHandoffPrepare,
         Self::CssHandoffMerge,
         Self::CssHandoffIndex,
+        Self::CssHandoffAggregate,
+        Self::CssHandoffVariables,
+        Self::CssHandoffShadow,
+        Self::CssFinalizeDefinitions,
+        Self::CssIndexAuthenticate,
+        Self::CssIndexRebuild,
+        Self::CssRootVariableMatch,
+        Self::CssRootVariableCapture,
+        Self::CssRootVariableResolve,
         Self::CssMathParse,
         Self::ImageQueueWait,
         Self::ImageFetch,
@@ -472,6 +500,8 @@ impl Phase {
         Self::InlineTextCollect,
         Self::GeometryFinalize,
         Self::GeometryContainerQueries,
+        Self::GeometryContainerQueriesReused,
+        Self::GeometryContainerQueriesInterleaved,
         Self::GeometryPrepareSnapshot,
         Self::GeometryPrepareWorker,
         Self::GeometryPrepareFontOwnerDbClone,
@@ -501,6 +531,14 @@ impl Phase {
         Self::CascadePrepareCommit,
         Self::CascadePrepareCancelBeforeInstall,
         Self::CascadePrepareCancelAfterInstall,
+        Self::SettledResizeRetired,
+        Self::SettledResizeCascadeFailed,
+        Self::SettledResizeGeometryBeginStale,
+        Self::SettledResizeGeometryBeginUnsupported,
+        Self::SettledResizeGeometryFailed,
+        Self::SettledResizeCommitted,
+        Self::SettledResizeCascadeCommitted,
+        Self::SettledResizeCommitRejected,
         Self::CascadePrepareCancelCursorPrepare,
         Self::CascadePrepareCancelBetweenSteps,
         Self::CascadePrepareCancelBeforeSend,
@@ -859,6 +897,15 @@ impl Phase {
             Self::CssHandoffPrepare => "css_handoff_prepare",
             Self::CssHandoffMerge => "css_handoff_merge",
             Self::CssHandoffIndex => "css_handoff_index",
+            Self::CssHandoffAggregate => "css_handoff_aggregate",
+            Self::CssHandoffVariables => "css_handoff_variables",
+            Self::CssHandoffShadow => "css_handoff_shadow",
+            Self::CssFinalizeDefinitions => "css_finalize_definitions",
+            Self::CssIndexAuthenticate => "css_index_authenticate",
+            Self::CssIndexRebuild => "css_index_rebuild",
+            Self::CssRootVariableMatch => "css_root_variable_match",
+            Self::CssRootVariableCapture => "css_root_variable_capture",
+            Self::CssRootVariableResolve => "css_root_variable_resolve",
             Self::CssMathParse => "css_math_parse",
             Self::ImageQueueWait => "image_queue_wait",
             Self::ImageFetch => "image_fetch",
@@ -917,6 +964,8 @@ impl Phase {
             Self::InlineTextCollect => "inline_text_collect",
             Self::GeometryFinalize => "geometry_finalize",
             Self::GeometryContainerQueries => "geometry_container_queries",
+            Self::GeometryContainerQueriesReused => "geometry_container_queries_reused",
+            Self::GeometryContainerQueriesInterleaved => "geometry_container_queries_interleaved",
             Self::GeometryPrepareSnapshot => "geometry_prepare_snapshot",
             Self::GeometryPrepareWorker => "geometry_prepare_worker",
             Self::GeometryPrepareFontOwnerDbClone => "geometry_prepare_font_owner_db_clone",
@@ -946,6 +995,14 @@ impl Phase {
             Self::CascadePrepareCommit => "cascade_prepare_commit",
             Self::CascadePrepareCancelBeforeInstall => "cascade_prepare_cancel_before_install",
             Self::CascadePrepareCancelAfterInstall => "cascade_prepare_cancel_after_install",
+            Self::SettledResizeRetired => "settled_resize_retired",
+            Self::SettledResizeCascadeFailed => "settled_resize_cascade_failed",
+            Self::SettledResizeGeometryBeginStale => "settled_resize_geometry_begin_stale",
+            Self::SettledResizeGeometryBeginUnsupported => "settled_resize_geometry_begin_unsupported",
+            Self::SettledResizeGeometryFailed => "settled_resize_geometry_failed",
+            Self::SettledResizeCommitted => "settled_resize_committed",
+            Self::SettledResizeCascadeCommitted => "settled_resize_cascade_committed",
+            Self::SettledResizeCommitRejected => "settled_resize_commit_rejected",
             Self::CascadePrepareCancelCursorPrepare => "cascade_prepare_cancel_cursor_prepare",
             Self::CascadePrepareCancelBetweenSteps => "cascade_prepare_cancel_between_steps",
             Self::CascadePrepareCancelBeforeSend => "cascade_prepare_cancel_before_send",
@@ -1239,6 +1296,7 @@ pub struct Snapshot {
     pub elapsed: Duration,
     pub timings: [Timing; Phase::ALL.len()],
     pub resources: Vec<ResourceTiming>,
+    pub rejections: Vec<Rejection>,
     pub input_timeline: Vec<InputTimelineEvent>,
     pub input_timeline_dropped: u64,
 }
@@ -1300,6 +1358,7 @@ struct ProfileState {
     started: Instant,
     timings: [Timing; Phase::ALL.len()],
     resources: Vec<ResourceTiming>,
+    rejections: VecDeque<Rejection>,
     pending_scroll: Option<Instant>,
     input_timeline: VecDeque<InputTimelineEvent>,
     input_timeline_sequence: u64,
@@ -1321,6 +1380,7 @@ impl ProfileState {
             started: Instant::now(),
             timings: [Timing::default(); Phase::ALL.len()],
             resources: Vec::new(),
+            rejections: VecDeque::new(),
             pending_scroll: None,
             input_timeline: VecDeque::new(),
             input_timeline_sequence: 0,
@@ -1343,6 +1403,11 @@ pub fn enable() {
 
 pub fn is_enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
+}
+
+pub(crate) fn disable() {
+    ENABLED.store(false, Ordering::Relaxed);
+    set_input_timeline_enabled(false);
 }
 
 pub(crate) fn set_group_raster_cache_enabled(enabled: bool) {
@@ -1570,6 +1635,25 @@ fn with_fill_profile_sink(enabled: bool, sink: impl FnOnce()) {
 
 /// One epoch-fenced collector lock per surface replay, including diagnostics.
 /// The resource iterator stays lazy if profiling was disabled or reset.
+/// Why a pipeline stage refused its input. Kept apart from timed resources,
+/// which retain only the slowest samples; the newest refusals win.
+#[derive(Clone, Debug)]
+pub struct Rejection {
+    pub stage: &'static str,
+    pub reason: String,
+}
+
+const REJECTION_CAPACITY: usize = 64;
+
+pub(crate) fn record_rejection(stage: &'static str, reason: impl Into<String>) {
+    if !is_enabled() { return; }
+    let epoch = EPOCH.load(Ordering::Relaxed);
+    let mut profile = state().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if profile.epoch != epoch { return; }
+    if profile.rejections.len() == REJECTION_CAPACITY { profile.rejections.pop_front(); }
+    profile.rejections.push_back(Rejection { stage, reason: reason.into() });
+}
+
 pub(crate) fn record_fill_batch(epoch: u64, batch: &FillProfileBatch,
     resources: impl IntoIterator<Item = ResourceTiming>) {
     with_fill_profile_sink(is_enabled(), || {
@@ -1588,6 +1672,7 @@ pub fn snapshot() -> Snapshot {
         elapsed: profile.started.elapsed(),
         timings: profile.timings,
         resources,
+        rejections: profile.rejections.iter().cloned().collect(),
         input_timeline: profile.input_timeline.iter().cloned().collect(),
         input_timeline_dropped: profile.input_timeline_dropped,
     }
@@ -1894,6 +1979,48 @@ mod tests {
         for (index, phase) in Phase::ALL.iter().enumerate() {
             assert_eq!(*phase as usize, index, "{}", phase.name());
         }
+    }
+
+    #[test]
+    fn css_handoff_finalization_phases_have_distinct_names_and_storage() {
+        let mut profile = ProfileState::new(1);
+        for (index, (phase, name)) in [
+            (Phase::CssHandoffAggregate, "css_handoff_aggregate"),
+            (Phase::CssHandoffVariables, "css_handoff_variables"),
+            (Phase::CssHandoffShadow, "css_handoff_shadow"),
+        ].into_iter().enumerate() {
+            assert_eq!(phase.name(), name);
+            assert_eq!(Phase::ALL[phase as usize], phase);
+            profile.timings[phase as usize].add(Duration::from_micros(index as u64 + 1));
+        }
+        assert_eq!(profile.timings[Phase::CssHandoffAggregate as usize].total_ns, 1000);
+        assert_eq!(profile.timings[Phase::CssHandoffVariables as usize].total_ns, 2000);
+        assert_eq!(profile.timings[Phase::CssHandoffShadow as usize].total_ns, 3000);
+        assert_eq!(profile.timings[Phase::CssHandoffMerge as usize].count, 0);
+    }
+
+    #[test]
+    fn css_finalization_detail_phases_have_exact_names_storage_and_epoch_fences() {
+        let mut profile = ProfileState::new(8);
+        for (index, (phase, name)) in [
+            (Phase::CssFinalizeDefinitions, "css_finalize_definitions"),
+            (Phase::CssIndexAuthenticate, "css_index_authenticate"),
+            (Phase::CssIndexRebuild, "css_index_rebuild"),
+            (Phase::CssRootVariableMatch, "css_root_variable_match"),
+            (Phase::CssRootVariableCapture, "css_root_variable_capture"),
+            (Phase::CssRootVariableResolve, "css_root_variable_resolve"),
+        ].into_iter().enumerate() {
+            assert_eq!(phase.name(), name);
+            assert_eq!(Phase::ALL[phase as usize], phase);
+            let elapsed = Duration::from_micros(index as u64 + 1);
+            add_timing_for_epoch(&mut profile, phase, elapsed, 7);
+            assert_eq!(profile.timings[phase as usize].count, 0);
+            add_timing_for_epoch(&mut profile, phase, elapsed, 8);
+            assert_eq!(profile.timings[phase as usize].count, 1);
+            assert_eq!(profile.timings[phase as usize].total_ns, (index as u64 + 1) * 1000);
+        }
+        assert_eq!(profile.timings[Phase::CssHandoffVariables as usize].count, 0);
+        assert_eq!(profile.timings[Phase::CssHandoffIndex as usize].count, 0);
     }
 
     #[test]

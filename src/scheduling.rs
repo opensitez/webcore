@@ -4,8 +4,50 @@ use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
+/// Mark the calling thread as work the user is waiting on. Style and geometry
+/// preparation gate the next visible frame; on hybrid CPUs the default class
+/// lets the scheduler run them on efficiency cores at a fraction of the speed.
+pub(crate) fn mark_user_waiting_thread() {
+    #[cfg(target_os = "macos")]
+    {
+        const QOS_CLASS_USER_INITIATED: u32 = 0x19;
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+        }
+        // SAFETY: changes only the calling thread's scheduling class.
+        unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0); }
+    }
+}
+
 pub(crate) const ANIMATION_FRAME_INTERVAL: std::time::Duration =
     std::time::Duration::from_nanos(16_666_667);
+
+pub(crate) fn idle_turn_due(
+    events_pending: bool,
+    flow: winit::event_loop::ControlFlow,
+    now: Instant,
+) -> bool {
+    use winit::event_loop::ControlFlow;
+    events_pending || match flow {
+        ControlFlow::Poll => true,
+        ControlFlow::WaitUntil(deadline) => now >= deadline,
+        ControlFlow::Wait => false,
+    }
+}
+
+pub(crate) fn merge_idle_control_flow(
+    current: winit::event_loop::ControlFlow,
+    requested: winit::event_loop::ControlFlow,
+) -> winit::event_loop::ControlFlow {
+    use winit::event_loop::ControlFlow;
+    match (current, requested) {
+        (ControlFlow::Poll, _) | (_, ControlFlow::Poll) => ControlFlow::Poll,
+        (ControlFlow::WaitUntil(a), ControlFlow::WaitUntil(b)) => ControlFlow::WaitUntil(a.min(b)),
+        (ControlFlow::WaitUntil(deadline), _) | (_, ControlFlow::WaitUntil(deadline)) =>
+            ControlFlow::WaitUntil(deadline),
+        _ => ControlFlow::Wait,
+    }
+}
 
 pub fn now_ms() -> f64 {
     static ORIGIN: OnceLock<Instant> = OnceLock::new();
@@ -138,6 +180,51 @@ pub fn reset() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_turn_due_keeps_events_and_deadlines_without_empty_wake_work() {
+        use winit::event_loop::ControlFlow::{Poll, Wait, WaitUntil};
+        let now = Instant::now();
+        let deadline = now + ANIMATION_FRAME_INTERVAL;
+        assert!(!idle_turn_due(false, Wait, now));
+        assert!(idle_turn_due(false, Poll, now));
+        for flow in [Wait, Poll, WaitUntil(deadline)] {
+            assert!(idle_turn_due(true, flow, now), "input/resource events are immediate");
+        }
+        for _ in 0..10_000 {
+            assert!(!idle_turn_due(false, WaitUntil(deadline), now));
+        }
+        assert!(!idle_turn_due(false, WaitUntil(deadline), deadline - std::time::Duration::from_nanos(1)));
+        assert!(idle_turn_due(false, WaitUntil(deadline), deadline));
+        assert!(idle_turn_due(false, WaitUntil(deadline), deadline + ANIMATION_FRAME_INTERVAL));
+    }
+
+    #[test]
+    fn collected_idle_flows_preserve_earliest_deadline_and_immediate_work() {
+        use winit::event_loop::ControlFlow::{Poll, Wait, WaitUntil};
+        let now = Instant::now();
+        let soon = WaitUntil(now + std::time::Duration::from_millis(1));
+        let later = WaitUntil(now + ANIMATION_FRAME_INTERVAL);
+        let choices = [Wait, soon, later, Poll];
+        let expected = [
+            [Wait, soon, later, Poll],
+            [soon, soon, soon, Poll],
+            [later, soon, later, Poll],
+            [Poll, Poll, Poll, Poll],
+        ];
+        for (a, &left) in choices.iter().enumerate() {
+            for (b, &right) in choices.iter().enumerate() {
+                assert_eq!(merge_idle_control_flow(left, right), expected[a][b]);
+                assert_eq!(merge_idle_control_flow(left, right), merge_idle_control_flow(right, left));
+                for &third in &choices {
+                    assert_eq!(merge_idle_control_flow(merge_idle_control_flow(left, right), third),
+                        merge_idle_control_flow(left, merge_idle_control_flow(right, third)));
+                }
+            }
+        }
+        assert_eq!(merge_idle_control_flow(soon, WaitUntil(now - ANIMATION_FRAME_INTERVAL)),
+            WaitUntil(now - ANIMATION_FRAME_INTERVAL));
+    }
 
     #[test]
     fn callbacks_registered_during_a_frame_wait_for_the_next_batch() {

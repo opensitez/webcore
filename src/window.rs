@@ -49,11 +49,14 @@ pub struct BrowsingContext {
     pub device_pixel_ratio: f64,
     /// `window.closed`.
     pub closed: bool,
+    /// The pinch-zoom visual viewport: its scale and its offset from the
+    /// layout viewport, in CSS px (cssom-view-1 §12).
+    pub visual_scale: f64,
+    pub visual_offset: (f64, f64),
 }
 
-/// `window.visualViewport`, projected from the layout viewport state this
-/// engine already owns. There is no pinch-zoom viewport split yet, so `scale`
-/// is `1` and visual/layout dimensions are the same.
+/// `window.visualViewport`: the layout viewport seen through the host's
+/// pinch zoom, set with [`set_visual_viewport`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VisualViewport {
     pub width: f64,
@@ -126,6 +129,8 @@ pub fn open(target: &str, features: &str) -> WindowId {
             viewport_w: width,
             viewport_h: height,
             device_pixel_ratio: 1.0,
+            visual_scale: 1.0,
+            visual_offset: (0.0, 0.0),
             closed: false,
         },
     );
@@ -178,6 +183,8 @@ pub fn adopt(document_id: DocumentId, name: &str) -> WindowId {
             viewport_w,
             viewport_h,
             device_pixel_ratio: 1.0,
+            visual_scale: 1.0,
+            visual_offset: (0.0, 0.0),
             closed: false,
         },
     );
@@ -277,9 +284,9 @@ pub fn inner_height(id: WindowId) -> f64 {
     with_window(id, |w| if w.closed { 0.0 } else { w.viewport_h }).unwrap_or(0.0)
 }
 
-/// `window.matchMedia(query)`.
+/// `window.matchMedia(query)`: a live list; listen for `change` on its `target`.
 pub fn match_media(id: WindowId, query: &str) -> Option<crate::dom::api::MediaQueryList> {
-    document(id).and_then(|d| registry::with_document(d, |doc| doc.match_media(query)))
+    document(id).and_then(|d| registry::with_document(d, |doc| doc.match_media_list(query)))
 }
 
 /// `window.resizeTo(width, height)`. Writes the document's viewport, which is
@@ -329,21 +336,52 @@ pub fn set_device_pixel_ratio(id: WindowId, ratio: f64) {
 
 /// `window.visualViewport`.
 pub fn visual_viewport(id: WindowId) -> Option<VisualViewport> {
-    let (document_id, closed, width, height) = with_window(id, |w| {
-        (w.document_id, w.closed, w.viewport_w, w.viewport_h)
+    let (document_id, closed, width, height, scale, (left, top)) = with_window(id, |w| {
+        (w.document_id, w.closed, w.viewport_w, w.viewport_h, w.visual_scale, w.visual_offset)
     })?;
     if closed {
         return None;
     }
     registry::with_document(document_id, |doc| VisualViewport {
-        width,
-        height,
-        scale: 1.0,
-        offset_left: 0.0,
-        offset_top: 0.0,
-        page_left: f64::from(doc.scroll_x),
-        page_top: f64::from(doc.scroll_y),
+        width: width / scale,
+        height: height / scale,
+        scale,
+        offset_left: left,
+        offset_top: top,
+        page_left: f64::from(doc.scroll_x) + left,
+        page_top: f64::from(doc.scroll_y) + top,
     })
+}
+
+/// The host's pinch zoom changed: `scale` (at least 1) and the visual
+/// viewport's offset within the layout viewport, clamped so it stays inside.
+/// cssom-view-1 §12: a scale change fires `resize` at `visualViewport`, and
+/// an offset change fires `scroll` there. Invalid input changes nothing.
+pub fn set_visual_viewport(id: WindowId, scale: f64, offset_left: f64, offset_top: f64) {
+    if !(scale.is_finite() && scale >= 1.0 && offset_left.is_finite() && offset_top.is_finite()) {
+        return;
+    }
+    let Some((document_id, resized, scrolled)) = (|| {
+        let mut ctx = contexts().lock().ok()?;
+        let w = ctx.windows.get_mut(&id).filter(|w| !w.closed)?;
+        let clamp = |offset: f64, extent: f64| offset.clamp(0.0, (extent - extent / scale).max(0.0));
+        let offset = (clamp(offset_left, w.viewport_w), clamp(offset_top, w.viewport_h));
+        let resized = w.visual_scale != scale;
+        let scrolled = w.visual_offset != offset;
+        w.visual_scale = scale;
+        w.visual_offset = offset;
+        Some((w.document_id, resized, scrolled))
+    })() else { return; };
+    registry::with_document(document_id, |doc| {
+        if resized { doc.fire_visual_viewport_resize(); }
+        // cssom-view-1 §12: the scroll event waits for the frame's scroll steps.
+        if scrolled {
+            let target = crate::dom::events::VISUAL_VIEWPORT_TARGET;
+            doc.queue_scroll_event(target);
+            // A host pinch pan has no end signal; it completes once quiet.
+            doc.note_user_scroll(target, std::time::Instant::now());
+        }
+    });
 }
 
 /// `window.screenX`.

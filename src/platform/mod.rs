@@ -101,6 +101,42 @@ struct SoftwareConversionCertificate<C> {
     chrome_rows: u32,
 }
 
+#[cfg(any(target_os = "macos", test))]
+struct RetainedSoftwarePage<C> {
+    certificate: SoftwareConversionCertificate<C>,
+    pixels: Arc<Pixmap>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn software_chrome_picture<C: PartialEq>(
+    previous: Option<&RetainedSoftwarePage<C>>,
+    current: Option<&SoftwareConversionCertificate<C>>,
+    pixels: &Pixmap,
+) -> Option<crate::gpu::PictureLayer> {
+    let previous = previous?;
+    let current = current?;
+    if &previous.certificate != current
+        || pixels.width() != current.width || pixels.height() != current.height
+        || previous.pixels.width() != current.width || previous.pixels.height() != current.height
+        || current.chrome_rows == 0 || current.chrome_rows >= current.height
+        || !current.scale.is_finite() || current.scale <= 0.0
+    { return None; }
+    let bytes = (current.width as usize).checked_mul(current.chrome_rows as usize)?.checked_mul(4)?;
+    if bytes > crate::gpu::MAX_PICTURE_BYTES { return None; }
+    let chrome = pixels.data().get(..bytes)?;
+    // Replacing an old header is exact only when the overlay hides it completely.
+    if !chrome.chunks_exact(4).all(|pixel| pixel[3] == 255) { return None; }
+    let mut snapshot = Vec::new();
+    snapshot.try_reserve_exact(bytes).ok()?;
+    snapshot.extend_from_slice(chrome);
+    Some(crate::gpu::PictureLayer {
+        surface: crate::gpu::RgbaSurface::new(Arc::new(snapshot), current.width, current.chrome_rows).ok()?,
+        transform: [1.0 / current.scale, 0.0, 0.0, 1.0 / current.scale, 0.0, 0.0],
+        opacity: 1.0,
+        clip: None,
+    })
+}
+
 fn persistent_rgba_certificate<C>(
     previous: Option<&SoftwareConversionCertificate<C>>, unchanged_storage: bool,
     software: bool, width: u32, height: u32, scale: f32,
@@ -203,6 +239,13 @@ pub struct Platform {
     pixmap: Option<Arc<Pixmap>>,
     framebuffer_pool: Vec<Arc<Pixmap>>,
     gpu_surface: crate::gpu::WindowSurface,
+    #[cfg(target_os = "macos")]
+    software_framebuffer: Option<crate::gpu::WindowSurface>,
+    #[cfg(target_os = "macos")]
+    software_page: Option<RetainedSoftwarePage<crate::browser_view::CompletedViewportPresentationKey>>,
+    // RGBA storage ownership is independent of softbuffer's ARGB buffer age.
+    #[cfg(target_os = "macos")]
+    software_rgba: Option<SoftwareConversionCertificate<crate::browser_view::CompletedViewportPresentationKey>>,
     last_video_frame: Option<VideoLayerFrame>,
     last_scroll_layer: Option<crate::renderer::RetainedScrollLayer>,
     last_pictures: Vec<crate::gpu::PictureLayer>,
@@ -253,6 +296,8 @@ impl Platform {
     }
 
     pub fn new_windowed(window: Arc<Window>) -> Self {
+        #[cfg(target_os = "macos")]
+        use_srgb_window_color_space(&window);
         let setup = crate::profile::span(crate::profile::Phase::PlatformSoftwareSetup);
         let context = Context::new(window.clone()).expect("Failed to create softbuffer context");
         let surface = Surface::new(&context, window.clone()).expect("Failed to create surface");
@@ -267,23 +312,36 @@ impl Platform {
             crate::gpu::Preference::Auto
         };
         let setup = crate::profile::span(crate::profile::Phase::PlatformNativeSetup);
+        let diagnostics = crate::gpu::Diagnostics {
+            enabled: crate::profile::is_enabled,
+            media_enabled: crate::profile::media_enabled,
+            record: |phase, duration| {
+                let phase = match phase {
+                    crate::gpu::Phase::LayerPresent => crate::profile::Phase::VideoLayerPresent,
+                    crate::gpu::Phase::ImageCreate => crate::profile::Phase::PlatformImageCreate,
+                    crate::gpu::Phase::Upload => crate::profile::Phase::PlatformUpload,
+                    crate::gpu::Phase::Commit => crate::profile::Phase::PlatformCommit,
+                };
+                crate::profile::record(phase, duration);
+            },
+        };
         let gpu_surface = crate::gpu::WindowSurface::new(window.clone(), preference)
-            .with_diagnostics(crate::gpu::Diagnostics {
-                enabled: crate::profile::is_enabled,
-                media_enabled: crate::profile::media_enabled,
-                record: |phase, duration| {
-                    let phase = match phase {
-                        crate::gpu::Phase::LayerPresent => crate::profile::Phase::VideoLayerPresent,
-                        crate::gpu::Phase::ImageCreate => crate::profile::Phase::PlatformImageCreate,
-                        crate::gpu::Phase::Upload => crate::profile::Phase::PlatformUpload,
-                        crate::gpu::Phase::Commit => crate::profile::Phase::PlatformCommit,
-                    };
-                    crate::profile::record(phase, duration);
-                },
-            });
+            .with_diagnostics(diagnostics);
+        // This submits CPU pixels only. It must not enable retained pictures,
+        // native scrolling or video layers while testing the software renderer.
+        // It replaces only changed framebuffer strips, so Core Animation does
+        // not colour-match the whole window per frame. `=0` selects softbuffer.
+        #[cfg(target_os = "macos")]
+        let software_framebuffer = (preference == crate::gpu::Preference::Software
+            && std::env::var("WEBCORE_SOFTWARE_FRAMEBUFFER_PRESENT").as_deref() != Ok("0"))
+            .then(|| crate::gpu::WindowSurface::new(window.clone(), crate::gpu::Preference::Auto)
+                .with_diagnostics(diagnostics))
+            .filter(|presenter| presenter.backend() == crate::gpu::Backend::CoreAnimation);
         drop(setup);
         if crate::profile::is_enabled() || crate::profile::media_enabled() {
             eprintln!("[accel] backend={:?} fallback={:?}", gpu_surface.backend(), gpu_surface.fallback_reason());
+            #[cfg(target_os = "macos")]
+            eprintln!("[accel] software_framebuffer={:?}", software_framebuffer.as_ref().map(|presenter| presenter.backend()));
         }
         let mut platform = Self {
             surface,
@@ -293,6 +351,12 @@ impl Platform {
             pixmap: None,
             framebuffer_pool: Vec::new(),
             gpu_surface,
+            #[cfg(target_os = "macos")]
+            software_framebuffer,
+            #[cfg(target_os = "macos")]
+            software_page: None,
+            #[cfg(target_os = "macos")]
+            software_rgba: None,
             last_video_frame: None,
             last_scroll_layer: None,
             last_pictures: Vec::new(),
@@ -369,9 +433,15 @@ impl Platform {
 
     pub fn resize(&mut self, width: u32, height: u32) {
         self.last_software_conversion = None;
+        #[cfg(target_os = "macos")]
+        { self.software_page = None; self.software_rgba = None; }
         self.width = width.max(1);
         self.height = height.max(1);
         self.gpu_surface.resize(self.width, self.height, self.scale_factor());
+        #[cfg(target_os = "macos")]
+        if let Some(presenter) = &mut self.software_framebuffer {
+            presenter.resize(self.width, self.height, self.window.scale_factor() as f32);
+        }
         // Discard cached pixmap so next render reallocates at the new size.
         self.pixmap = None;
         self.framebuffer_pool.clear();
@@ -447,7 +517,12 @@ impl Platform {
             .map(|p| p.width() != self.width || p.height() != self.height)
             .unwrap_or(true);
         let unchanged_storage = rgba_storage_is_current(self.pixmap.as_ref(), self.width, self.height);
-        let previous_rgba = persistent_rgba_certificate(self.last_software_conversion.as_ref(),
+        let previous_content = self.last_software_conversion.as_ref();
+        #[cfg(target_os = "macos")]
+        let previous_content = if self.software_framebuffer.is_some() {
+            self.software_rgba.as_ref()
+        } else { previous_content };
+        let previous_rgba = persistent_rgba_certificate(previous_content,
             unchanged_storage, !self.gpu_surface.supports_layers()
                 && self.last_pictures.is_empty() && self.last_video_frame.is_none()
                 && self.last_scroll_layer.is_none(), self.width, self.height, scale)
@@ -456,6 +531,8 @@ impl Platform {
             });
         if need_new {
             self.last_software_conversion = None;
+            #[cfg(target_os = "macos")]
+            { self.software_rgba = None; }
             self.pixmap = Pixmap::new(self.width, self.height).map(Arc::new);
         } else if self.pixmap.as_ref().is_some_and(|p| Arc::strong_count(p) != 1) {
             // Core Animation may still be reading a previous frame. Recycle only
@@ -475,6 +552,8 @@ impl Platform {
             Some(p) => p,
             None => {
                 self.last_software_conversion = None;
+                #[cfg(target_os = "macos")]
+                { self.software_rgba = None; }
                 return false;
             }
         };
@@ -490,6 +569,8 @@ impl Platform {
             && retained_base.is_none() && self.last_pictures.is_empty()
             && self.last_video_frame.is_none() && self.last_scroll_layer.is_none();
         if !software { self.last_software_conversion = None; }
+        #[cfg(target_os = "macos")]
+        { self.software_rgba = None; }
         let current_conversion = software.then_some(chrome_only).flatten().filter(|proof| {
             let covered = chrome_page_covers_window(proof.page.physical_dimensions(),
                 self.width, self.height, proof.chrome_rows);
@@ -552,6 +633,30 @@ impl Platform {
 
         let pixmap = self.pixmap.as_ref().unwrap();
 
+        #[cfg(target_os = "macos")]
+        if let Some(presenter) = &mut self.software_framebuffer {
+            self.last_software_conversion = None;
+            let picture = software_chrome_picture(self.software_page.as_ref(), current_conversion.as_ref(), pixmap);
+            let base = if picture.is_some() {
+                &self.software_page.as_ref().unwrap().pixels
+            } else { pixmap };
+            let _span = crate::profile::span(crate::profile::Phase::PlatformPresent);
+            // Empty pictures also clear a previous header after a page change.
+            if presenter.present_framebuffer_with_pictures(base, picture.as_slice()) {
+                self.software_rgba = current_conversion;
+                if picture.is_none() {
+                    self.software_page = current_conversion.map(|certificate|
+                        RetainedSoftwarePage { certificate, pixels: pixmap.clone() });
+                }
+                return true;
+            }
+            // The existing presenter retires failed native resources. Resume
+            // ordinary softbuffer acquisition/conversion in this same frame.
+            self.software_framebuffer = None;
+            self.software_page = None;
+            self.software_rgba = None;
+        }
+
         // Blit premultiplied RGBA bytes into softbuffer's 0xAARRGGBB pixels.
         // Consume the old certificate before fallible acquire/present; only a
         // successful software presentation publishes its replacement below.
@@ -586,9 +691,250 @@ impl Platform {
     }
 }
 
+
+/// Frames are rendered in sRGB. An sRGB window lets the window server match
+/// them to the display during composition instead of Core Animation
+/// converting every committed image on the CPU.
+#[cfg(target_os = "macos")]
+fn use_srgb_window_color_space(window: &Window) {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(handle) = window.window_handle() else { return; };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else { return; };
+    let view: *mut AnyObject = handle.ns_view.as_ptr().cast();
+    unsafe {
+        let ns_window: *mut AnyObject = msg_send![view, window];
+        if ns_window.is_null() { return; }
+        let srgb: *mut AnyObject = msg_send![class!(NSColorSpace), sRGBColorSpace];
+        let _: () = msg_send![ns_window, setColorSpace: srgb];
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Clone, Copy, PartialEq)]
+    struct SoftwarePageTestKey {
+        owner: u64,
+        publication: u64,
+        scroll_y: u32,
+    }
+
+    fn software_page_test_certificate(scale: f32) -> SoftwareConversionCertificate<SoftwarePageTestKey> {
+        SoftwareConversionCertificate {
+            page: SoftwarePageTestKey { owner: 1, publication: 1, scroll_y: 0 },
+            width: (16.0 * scale) as u32,
+            height: (12.0 * scale) as u32,
+            scale,
+            chrome_rows: (4.0 * scale) as u32,
+        }
+    }
+
+    fn software_page_test_frame(
+        certificate: &SoftwareConversionCertificate<SoftwarePageTestKey>,
+        header: [u8; 4], page_seed: u8,
+    ) -> Pixmap {
+        let mut pixels = Pixmap::new(certificate.width, certificate.height).unwrap();
+        for (index, pixel) in pixels.data_mut().chunks_exact_mut(4).enumerate() {
+            let x = index % certificate.width as usize;
+            let y = index / certificate.width as usize;
+            if y < certificate.chrome_rows as usize {
+                pixel.copy_from_slice(&header);
+            } else {
+                pixel.copy_from_slice(&[
+                    page_seed.wrapping_add(x as u8),
+                    page_seed.wrapping_add(y as u8), 37, 255,
+                ]);
+            }
+        }
+        pixels
+    }
+
+    // Only flatten the helper-selected base and pictures. A full-frame fallback
+    // is a pixel fixture here, not evidence that a native submission succeeded.
+    fn assert_software_page_test_flattened(
+        previous: Option<&RetainedSoftwarePage<SoftwarePageTestKey>>,
+        certificate: &SoftwareConversionCertificate<SoftwarePageTestKey>,
+        canonical: &Pixmap, expect_overlay: bool,
+    ) {
+        let picture = software_chrome_picture(previous, Some(certificate), canonical);
+        assert_eq!(picture.is_some(), expect_overlay);
+        let mut actual = if picture.is_some() {
+            previous.unwrap().pixels.as_ref().clone()
+        } else {
+            canonical.clone()
+        };
+        assert!(crate::gpu::draw_pictures(&mut actual, picture.as_slice(), certificate.scale));
+        assert_eq!((actual.width(), actual.height()), (canonical.width(), canonical.height()));
+        assert_eq!(actual.data(), canonical.data());
+    }
+
+    #[test]
+    fn software_chrome_picture_opaque_transparent_opaque_flattened_parity() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for transparent_header in [[0, 0, 0, 0], [20, 30, 40, 128]] {
+                let certificate = software_page_test_certificate(scale);
+                let initial = software_page_test_frame(&certificate, [180, 20, 10, 255], 50);
+                let previous = RetainedSoftwarePage { certificate, pixels: Arc::new(initial.clone()) };
+                let opaque = software_page_test_frame(&certificate, [30, 160, 80, 255], 50);
+                assert_software_page_test_flattened(Some(&previous), &certificate, &opaque, true);
+                let transparent = software_page_test_frame(&certificate, transparent_header, 50);
+                assert_software_page_test_flattened(Some(&previous), &certificate, &transparent, false);
+                assert_eq!(previous.pixels.data(), initial.data(), "the retained base is immutable");
+
+                // Explicitly supply the full-frame fallback as the next base;
+                // this does not execute Platform's presentation state machine.
+                let rebased = RetainedSoftwarePage { certificate, pixels: Arc::new(transparent) };
+                let next_opaque = software_page_test_frame(&certificate, [70, 90, 110, 255], 50);
+                assert_software_page_test_flattened(Some(&rebased), &certificate, &next_opaque, true);
+            }
+        }
+    }
+
+    #[test]
+    fn software_chrome_picture_page_owner_transition_flattened_parity() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let certificate = software_page_test_certificate(scale);
+            let initial = software_page_test_frame(&certificate, [10, 20, 30, 255], 50);
+            let previous = RetainedSoftwarePage { certificate, pixels: Arc::new(initial) };
+            let changed = SoftwareConversionCertificate {
+                page: SoftwarePageTestKey { owner: 2, ..certificate.page }, ..certificate
+            };
+            let canonical = software_page_test_frame(&changed, [40, 50, 60, 255], 100);
+            let page_start = changed.width as usize * changed.chrome_rows as usize * 4;
+            assert_ne!(&previous.pixels.data()[page_start..], &canonical.data()[page_start..]);
+            assert_software_page_test_flattened(Some(&previous), &changed, &canonical, false);
+            let rebased = RetainedSoftwarePage { certificate: changed, pixels: Arc::new(canonical) };
+            let next = software_page_test_frame(&changed, [70, 80, 90, 255], 100);
+            assert_software_page_test_flattened(Some(&rebased), &changed, &next, true);
+        }
+    }
+
+    #[test]
+    fn software_chrome_picture_scroll_publication_transition_flattened_parity() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let initial_certificate = software_page_test_certificate(scale);
+            let initial = software_page_test_frame(&initial_certificate, [10, 20, 30, 255], 50);
+            let original = RetainedSoftwarePage { certificate: initial_certificate, pixels: Arc::new(initial) };
+            let mut previous = RetainedSoftwarePage {
+                certificate: original.certificate, pixels: original.pixels.clone(),
+            };
+            // Abstract opaque BrowserView keys: publication changes even when
+            // scrolling back to the original offset and identical page pixels.
+            for (publication, scroll_y, seed) in [(2, 24, 100), (3, 0, 50)] {
+                let changed = SoftwareConversionCertificate {
+                    page: SoftwarePageTestKey { publication, scroll_y, ..initial_certificate.page },
+                    ..initial_certificate
+                };
+                let canonical = software_page_test_frame(&changed, [40, 50, 60, 255], seed);
+                assert_software_page_test_flattened(Some(&previous), &changed, &canonical, false);
+                assert_software_page_test_flattened(Some(&original), &changed, &canonical, false);
+                previous = RetainedSoftwarePage { certificate: changed, pixels: Arc::new(canonical) };
+                let next = software_page_test_frame(&changed, [70, 80, 90, 255], seed);
+                assert_software_page_test_flattened(Some(&previous), &changed, &next, true);
+            }
+        }
+    }
+
+    #[test]
+    fn software_chrome_picture_resize_transition_flattened_parity() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let certificate = software_page_test_certificate(scale);
+            let previous = RetainedSoftwarePage {
+                certificate,
+                pixels: Arc::new(software_page_test_frame(&certificate, [10, 20, 30, 255], 50)),
+            };
+            for case in 0..4 {
+                let mut changed = certificate;
+                match case {
+                    0 => changed.width += 4,
+                    1 => changed.height -= 2,
+                    2 => changed.chrome_rows += 1,
+                    _ => changed.scale *= 2.0,
+                }
+                let canonical = software_page_test_frame(&changed, [40, 50, 60, 255], 100);
+                assert_software_page_test_flattened(Some(&previous), &changed, &canonical, false);
+                // Resize clears software_page; test its absent-base input too.
+                assert_software_page_test_flattened(None, &changed, &canonical, false);
+                let rebased = RetainedSoftwarePage { certificate: changed, pixels: Arc::new(canonical) };
+                let next = software_page_test_frame(&changed, [70, 80, 90, 255], 100);
+                assert_software_page_test_flattened(Some(&rebased), &changed, &next, true);
+            }
+        }
+    }
+
+    #[test]
+    fn software_chrome_picture_retains_page_with_exact_full_frame_pixels() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let width = (12.0 * scale) as u32;
+            let height = (10.0 * scale) as u32;
+            let rows = (4.0 * scale) as u32;
+            let certificate = SoftwareConversionCertificate {
+                page: 7_u64, width, height, scale, chrome_rows: rows,
+            };
+            let mut base = Pixmap::new(width, height).unwrap();
+            base.fill(tiny_skia::Color::from_rgba8(10, 20, 180, 255));
+            let bytes = width as usize * rows as usize * 4;
+            for pixel in base.data_mut()[..bytes].chunks_exact_mut(4) {
+                pixel.copy_from_slice(&[180, 20, 10, 255]);
+            }
+            let previous = RetainedSoftwarePage { certificate, pixels: Arc::new(base) };
+            let mut current = previous.pixels.as_ref().clone();
+            for pixel in current.data_mut()[..bytes].chunks_exact_mut(4) {
+                pixel.copy_from_slice(&[30, 160, 80, 255]);
+            }
+            let picture = software_chrome_picture(Some(&previous), Some(&certificate), &current).unwrap();
+            assert_eq!(picture.surface.pixels().len(), bytes);
+            assert_eq!(picture.surface.dimensions(), (width, rows));
+            assert!(picture.surface.pixels().len() < current.data().len());
+            let mut actual = previous.pixels.as_ref().clone();
+            assert!(crate::gpu::draw_pictures(&mut actual, &[picture.clone()], scale));
+            assert_eq!(actual.data(), current.data(), "DPR={scale}");
+            assert_eq!(&previous.pixels.data()[..4], &[180, 20, 10, 255]);
+            current.data_mut()[..bytes].fill(0);
+            let mut retained = previous.pixels.as_ref().clone();
+            assert!(crate::gpu::draw_pictures(&mut retained, &[picture], scale));
+            assert_eq!(retained.data(), actual.data(), "the header snapshot must own its bytes");
+        }
+    }
+
+    #[test]
+    fn software_chrome_picture_rejects_stale_geometry_owner_and_transparent_header() {
+        let certificate = SoftwareConversionCertificate {
+            page: 7_u64, width: 12, height: 10, scale: 2.0, chrome_rows: 4,
+        };
+        let mut pixels = Pixmap::new(12, 10).unwrap();
+        pixels.fill(tiny_skia::Color::from_rgba8(20, 40, 60, 255));
+        let previous = RetainedSoftwarePage { certificate, pixels: Arc::new(pixels.clone()) };
+        assert!(software_chrome_picture(Some(&previous), Some(&certificate), &pixels).is_some());
+        assert!(software_chrome_picture(None, Some(&certificate), &pixels).is_none());
+        assert!(software_chrome_picture(Some(&previous), None, &pixels).is_none());
+        for case in 0..7 {
+            let mut changed = certificate;
+            match case {
+                0 => changed.page += 1,
+                1 => changed.width += 1,
+                2 => changed.height += 1,
+                3 => changed.scale = 1.0,
+                4 => changed.scale = f32::NAN,
+                5 => changed.chrome_rows = 0,
+                _ => changed.chrome_rows = changed.height,
+            }
+            assert!(software_chrome_picture(Some(&previous), Some(&changed), &pixels).is_none(), "case={case}");
+        }
+        let wrong_size = RetainedSoftwarePage {
+            certificate, pixels: Arc::new(Pixmap::new(11, 10).unwrap()),
+        };
+        assert!(software_chrome_picture(Some(&wrong_size), Some(&certificate), &pixels).is_none());
+        pixels.data_mut()[3] = 128;
+        assert!(software_chrome_picture(Some(&previous), Some(&certificate), &pixels).is_none());
+        pixels.data_mut()[3] = 255;
+        pixels.data_mut()[12 * 4 * 4 + 3] = 128;
+        assert!(software_chrome_picture(Some(&previous), Some(&certificate), &pixels).is_some(),
+            "transparency in the retained page must not disqualify opaque chrome");
+    }
 
     #[test]
     fn persistent_rgba_page_certificate_requires_same_storage_geometry_and_software_owner() {

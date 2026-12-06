@@ -1168,6 +1168,10 @@ fn stylesheet_has_content(sheet: &css::Stylesheet) -> bool {
     !sheet.rules.is_empty()
         || !sheet.variables.is_empty()
         || !sheet.font_faces.is_empty()
+        || !sheet.font_feature_values.is_empty()
+        || !sheet.font_palette_values.is_empty()
+        || !sheet.position_try.is_empty()
+        || !sheet.view_transition_rules.is_empty()
         || !sheet.keyframes.is_empty()
         || !sheet.keyframe_rules.is_empty()
         || !sheet.page_rules.is_empty()
@@ -1340,6 +1344,13 @@ fn scope_imported_layer(sheet: &mut css::Stylesheet, layer: &str) {
             format!("{layer}.{}", rule.layer)
         };
     }
+    for rule in &mut sheet.view_transition_rules {
+        rule.layer = if rule.layer.is_empty() {
+            layer.to_string()
+        } else {
+            format!("{layer}.{}", rule.layer)
+        };
+    }
 }
 
 fn emit_css_imports(
@@ -1358,16 +1369,21 @@ fn emit_css_imports(
     }
     let cleaned = css::parser::strip_css_comments(css_text);
     let mut count = 0;
+    let mut conditions = css::parser::NamespaceBindings::default();
     for unit in complete_css_units(&cleaned) {
         let unit = unit.trim();
         if unit.to_ascii_lowercase().starts_with("@charset") {
+            continue;
+        }
+        if let Some((name, supported)) = css::parser::supports_condition_unit(unit, &conditions) {
+            conditions.define_supports_condition(name, supported);
             continue;
         }
         let Some(target) = css_import_target(unit) else {
             break;
         };
         if target.supports.is_some_and(|condition| {
-            !css::parser::supports_condition_matches(&format!("({condition})"))
+            !css::parser::supports_condition_matches_with_namespaces(&format!("({condition})"), &conditions)
         }) {
             continue;
         }
@@ -1575,6 +1591,9 @@ struct CssStreamBuffer {
     context: std::sync::Arc<[css::parser::GroupRule]>,
     unit_start: usize,
     opaque_depth: Option<usize>,
+    /// Top-level `@supports-condition` names seen so far in this sheet, for
+    /// the `@supports` groups opened after them.
+    conditions: css::parser::NamespaceBindings,
 }
 
 #[derive(Default)]
@@ -1603,7 +1622,8 @@ fn record_css_import_prefix_work(lowercase_bytes: usize) {
 
 enum CssStreamUnit {
     Source { text: String, groups: std::sync::Arc<[css::parser::GroupRule]> },
-    Open(std::sync::Arc<[css::parser::GroupRule]>),
+    /// A grouping rule opened: the open chain (it last) and its header text.
+    Open(std::sync::Arc<[css::parser::GroupRule]>, std::sync::Arc<str>),
 }
 
 impl CssStreamBatch {
@@ -1634,7 +1654,11 @@ impl CssStreamBatch {
                 #[cfg(test)]
                 record_css_import_prefix_work(0);
                 if rule.get(..8).is_some_and(|head| head.eq_ignore_ascii_case("@charset")) { continue; }
-                if *prefix && css_import_target(rule).is_some() {
+                // `@supports-condition` may precede `@import` (css-conditional-5
+                // §8); it stays in the prefix so `supports(--name)` can see it.
+                if *prefix && (css_import_target(rule).is_some()
+                    || css::parser::supports_condition_unit(rule, &Default::default()).is_some())
+                {
                     imports.push_str(rule);
                     imports.push('\n');
                 } else {
@@ -1696,7 +1720,8 @@ impl CssStreamBatch {
                     }
                     sheet.parse_and_add_streamed_group(&text, url, media, &groups);
                 }
-                CssStreamUnit::Open(groups) => {
+                CssStreamUnit::Open(groups, header) => {
+                    sheet.open_streamed_cssom_group(&groups, &header);
                     if groups.iter().all(css::parser::GroupRule::enabled)
                         && let Some(css::parser::GroupRule::Layer(name)) = groups.last()
                     {
@@ -1740,20 +1765,24 @@ impl CssStreamBuffer {
         let context = &mut self.context;
         let start = &mut self.unit_start;
         let opaque = &mut self.opaque_depth;
+        let conditions = &mut self.conditions;
         self.scanner.scan_events(text, eof, |event| {
             match event {
                 RuleBoundaryEvent::BlockOpen { offset, depth } if opaque.is_none() => {
                     let parent_layer = groups.iter().fold("", |layer, group| group.layer(layer));
-                    if let Some(group) = css::parser::GroupRule::parse(&text[*start..offset], parent_layer) {
+                    if let Some(group) = css::parser::GroupRule::parse_with_namespaces(
+                        &text[*start..offset], parent_layer, conditions)
+                    {
                         groups.push(group);
                         *context = groups.clone().into();
-                        batch.units.push(CssStreamUnit::Open(context.clone()));
+                        batch.units.push(CssStreamUnit::Open(context.clone(), text[*start..offset].into()));
                         *start = offset + 1;
                         consumed = *start;
                     } else { *opaque = Some(depth); }
                 }
                 RuleBoundaryEvent::BlockClose { end, depth } => {
                     if *opaque == Some(depth) {
+                        if groups.is_empty() { define_streamed_supports_condition(&text[*start..end], conditions); }
                         batch.source(&text[*start..end], context);
                         *opaque = None;
                         *start = end;
@@ -1790,6 +1819,13 @@ impl CssStreamBuffer {
             self.unit_start -= consumed;
         }
         batch
+    }
+}
+
+/// Record `unit` if it is a whole `@supports-condition` rule.
+fn define_streamed_supports_condition(unit: &str, conditions: &mut css::parser::NamespaceBindings) {
+    if let Some((name, supported)) = css::parser::supports_condition_unit(unit, conditions) {
+        conditions.define_supports_condition(name, supported);
     }
 }
 
@@ -1906,6 +1942,31 @@ fn parse_complete_stylesheet(
         sheet.parse_and_add_with_base_media_conditions(text, css_url, media);
     }
     sheet
+}
+
+/// A shadow tree's inline `<style>` text that starts with `@import` rules,
+/// parsed with those imports in place (css-cascade-5 §2.1; WPT css-shadow
+/// `shadow-at-import`). `None` when the text has no `@import` prefix, so
+/// callers keep their plain parse.
+///
+/// Imports are read synchronously, and only `file:` URLs resolved against a
+/// `file:` document are read. A shadow sheet is rebuilt on the main thread
+/// (`attachShadow` + `innerHTML`, media refresh), where a network fetch would
+/// block. A remote `@import` in a shadow sheet is dropped, as before this
+/// helper existed, because no asynchronous shadow-sheet loader exists.
+pub(crate) fn shadow_inline_sheet_with_imports(text: &str, base_url: &str) -> Option<css::Stylesheet> {
+    if !base_url.starts_with("file:") { return None; }
+    let cleaned = css::parser::strip_css_comments(text);
+    if !complete_css_units(&cleaned).into_iter().any(|unit| css_import_target(unit.trim()).is_some()) {
+        return None;
+    }
+    let loader: StylesheetLoader = std::sync::Arc::new(|url: &str| {
+        // A `file:` base resolves to `file:` URLs or bare paths.
+        if url.starts_with("http://") || url.starts_with("https://") {
+            Err(format!("shadow @import not loaded: {url}"))
+        } else { fetch_text(url) }
+    });
+    Some(parse_complete_stylesheet(text, base_url, &css::MediaConditions::default(), &loader))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2678,6 +2739,28 @@ fn prefix_extract(source: &str, initial: bool, legacy: bool) -> (String, bool, [
 }
 
 #[test]
+fn streamed_supports_groups_see_earlier_supports_condition_rules() {
+    let batch = CssStreamBuffer::default().push_batch(concat!(
+        "@supports (--flex) { a { color: red } }",
+        "@supports-condition --flex { display: flex; p { color: red } }",
+        "@supports (--flex) { p { color: green } }",
+        "@supports (--nope) { p { color: blue } }",
+        "@supports-condition --bad { display: bogus }",
+        "@supports not (--bad) { q { color: green } }",
+        "@media screen { @supports (--flex) { i { color: green } } }",
+    ), true);
+    let enabled: Vec<bool> = batch.units.iter().filter_map(|unit| match unit {
+        CssStreamUnit::Open(groups, _) => groups.last().filter(|group| matches!(group, css::parser::GroupRule::Supports(_)))
+            .map(css::parser::GroupRule::enabled),
+        _ => None,
+    }).collect();
+    // A reference before the definition does not see it ("subsequent").
+    assert_eq!(enabled, [false, true, false, true, true]);
+    let (imports, prefix, _) = prefix_extract("@supports-condition --x { color: red } @import 'a.css' supports(--x);", true, false);
+    assert!(prefix && imports.contains("@supports-condition") && imports.contains("@import"), "{imports}");
+}
+
+#[test]
 fn css_import_prefix_4096_classifications_to_one_and_zero_lowercase_bytes() {
     let source = (0..4096).map(|index| format!(".r{index}{{color:red}}" )).collect::<String>();
     let batch = CssStreamBuffer::default().push_batch(&source, true);
@@ -3238,6 +3321,31 @@ fn css_import_prefix_paused_tail_publishes_and_future_import_stays_ignored() {
             assert_eq!(actual.layer_declarations, expected.layer_declarations, "split {split}");
             assert_eq!(format!("{:?}", actual.counter_styles), format!("{:?}", expected.counter_styles));
             assert_eq!(format!("{:?}", actual.keyframe_rules), format!("{:?}", expected.keyframe_rules));
+        }
+    }
+
+    #[test]
+    fn streamed_units_inside_groups_list_as_the_whole_sheet_does() {
+        // cssom-1 §6.4.7: a sheet that streams in chunks lists the same
+        // CSSOM tree as one parsed whole (row 19464 (c)).
+        let source = "a { color: red } @media screen { b { color: red } @supports (display: grid) { c { color: red } \
+            @layer x { d { color: red } } e { color: red } } f { color: red } } \
+            @media print { @font-face { font-family: P; src: url(p.woff2) } } g { color: red }";
+        let media = css::MediaConditions::default();
+        let mut expected = css::Stylesheet::default();
+        expected.parse_and_add_with_base_media_conditions(source, "https://stream.test/s.css", &media);
+        let whole = expected.grouped_css_rules(&[]).unwrap();
+        assert_eq!(whole.len(), 4, "{whole:?}");
+        for split in source.char_indices().map(|(i, _)| i).chain([source.len()]) {
+            let mut buffer = CssStreamBuffer::default();
+            let mut actual = css::Stylesheet::default();
+            for (chunk, eof) in [(&source[..split], false), (&source[split..], true)] {
+                actual.append_fragment(buffer.push_batch(chunk, eof).parse("https://stream.test/s.css", &media));
+            }
+            assert!(actual.cssom_groups_well_formed(), "split {split}");
+            assert_eq!(actual.grouped_css_rules(&[]).unwrap(), whole, "split {split}");
+            assert_eq!(actual.grouped_css_rules(&[1, 1]), expected.grouped_css_rules(&[1, 1]), "split {split}");
+            assert!(actual.font_faces.is_empty(), "a streamed print face stays inert, split {split}");
         }
     }
 
@@ -4665,6 +4773,44 @@ fn css_import_prefix_paused_tail_publishes_and_future_import_stays_ignored() {
     }
 
     #[test]
+    fn import_supports_sees_earlier_supports_condition_rules() {
+        // css-conditional-5 §8: `@supports-condition` may precede `@import`,
+        // and `supports(--name)` then tests the named condition.
+        let loader: StylesheetLoader = Arc::new(|url| match url {
+            "https://site.test/base.css" => Ok(concat!(
+                "@supports-condition --grid { display: grid; gap: 1px }",
+                "@supports-condition --bogus { display: invented-value }",
+                "@import 'skip.css' supports(--bogus);",
+                "@import 'skip.css' supports(--undefined);",
+                "@import 'use.css' supports(--grid);",
+                "@supports (--grid) { .title { background-color: green } }",
+                "@supports (--bogus) { .title { background-color: red } }",
+                ".title { color: blue }"
+            )
+            .into()),
+            "https://site.test/use.css" => Ok(".title { color: red }".into()),
+            _ => panic!("unexpected import fetch: {url}"),
+        });
+        let result = load_stylesheet_cached(
+            "test-supports-condition-import".into(),
+            "https://site.test/base.css".into(),
+            String::new(),
+            loader,
+            None,
+            false,
+            |_| {},
+        );
+        let decls: Vec<_> = result.sheet.rules.iter()
+            .map(|rule| (rule.declarations.get("color").cloned(), rule.declarations.get("background-color").cloned()))
+            .collect();
+        assert_eq!(decls, [
+            (Some("red".to_owned()), None),
+            (None, Some("green".to_owned())),
+            (Some("blue".to_owned()), None),
+        ]);
+    }
+
+    #[test]
     fn imported_media_list_stays_bounded_by_the_link_media() {
         let loader: StylesheetLoader = Arc::new(|url| match url {
             "https://site.test/base.css" => Ok("@import 'theme.css' screen, print;".into()),
@@ -4689,12 +4835,12 @@ fn css_import_prefix_paused_tail_publishes_and_future_import_stays_ignored() {
         let loader: StylesheetLoader = Arc::new(|url| match url {
             "https://site.test/base.css" => Ok(concat!(
                 "@import 'theme.css' supports(display: grid) layer(theme);",
-                "@layer override { .title { color: blue } }"
+                "@layer override { .title { color: blue } @view-transition { navigation: auto } }"
             )
             .into()),
             "https://site.test/theme.css" => Ok(concat!(
-                ".title { color: red }",
-                "@layer accent { .title { color: green } }"
+                ".title { color: red } @view-transition { navigation: none }",
+                "@layer accent { .title { color: green } @view-transition { navigation: none } }"
             )
             .into()),
             _ => panic!("unexpected import fetch: {url}"),
@@ -4719,6 +4865,10 @@ fn css_import_prefix_paused_tail_publishes_and_future_import_stays_ignored() {
                 .iter()
                 .map(|rule| rule.layer.as_str())
                 .collect::<Vec<_>>(),
+            ["theme", "theme.accent", "override"]
+        );
+        assert_eq!(
+            result.sheet.view_transition_rules.iter().map(|rule| rule.layer.as_str()).collect::<Vec<_>>(),
             ["theme", "theme.accent", "override"]
         );
         assert_eq!(
@@ -5418,8 +5568,10 @@ pub mod loading;
 pub mod markdown;
 pub mod platform;
 pub mod profile;
+mod network_log;
 pub mod renderer;
 pub mod scheduling;
+pub(crate) mod stack_frames;
 pub mod svg;
 pub mod ui_events;
 pub mod video;
@@ -5430,10 +5582,16 @@ pub use fonts as woff;
 
 #[cfg(test)]
 pub mod tests;
+/// Browser host support for page scripts executed by baby-js.
+#[cfg(any(test, feature = "replay"))]
+#[path = "tests/script_replay.rs"]
+pub mod script_replay;
+#[cfg(any(test, feature = "replay"))]
+pub mod replay_runner;
 
 pub mod browser;
 pub mod inspection;
-pub use browser_view::BrowserView;
+pub use browser_view::{BrowserView, ContextMenuRequest};
 pub use dom::HtmlEventType;
 pub use frame::{EngineCallbacks, EngineFrame};
 pub use html::streaming::{DomMutation, ResourceKind, StreamingParser};
@@ -5630,7 +5788,48 @@ pub(crate) fn load_html_reusing_with_resource_loaders_and_wait_mode(
     load_html_with_resource_loaders_and_initial_layout(
         html, base_url, viewport_width, viewport_height, registry, reuse,
         stylesheet_loader, streaming_stylesheet_loader, image_loader, load_images,
-        load_external_stylesheets, use_cached_external_stylesheets, css_wait, true, None,
+        load_external_stylesheets, use_cached_external_stylesheets, css_wait, true, None, MarkupKind::Html,
+    )
+}
+
+/// The markup a loader parses: an HTML document, or a standalone SVG
+/// document (`image/svg+xml`, parsed as XML with the `<svg>` as the
+/// document element).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkupKind {
+    Html,
+    Svg,
+}
+
+/// `load_html_reusing`'s twin for a standalone SVG document: the same load
+/// pipeline (stylesheets, cascade, layout, images, `load` events), over a
+/// tree whose document element is the resource's outermost `<svg>`.
+pub fn load_svg_reusing(
+    markup: &str,
+    base_url: &str,
+    viewport_width: f32,
+    viewport_height: f32,
+    registry: types::ComponentRegistry,
+    reuse: Option<&mut Renderer>,
+) -> Document {
+    load_svg_reusing_from_navigation(
+        markup, base_url, viewport_width, viewport_height, registry, reuse, None,
+    )
+}
+
+pub(crate) fn load_svg_reusing_from_navigation(
+    markup: &str,
+    base_url: &str,
+    viewport_width: f32,
+    viewport_height: f32,
+    registry: types::ComponentRegistry,
+    reuse: Option<&mut Renderer>,
+    paint: Option<svg::paint_fetch::SvgPaintNavigation>,
+) -> Document {
+    load_markup_with_initial_layout_and_svg_paint(
+        markup, base_url, viewport_width, viewport_height, registry, reuse,
+        None, None, None, true, true, true, std::time::Duration::from_secs(2), true, None,
+        MarkupKind::Svg, paint,
     )
 }
 
@@ -5643,7 +5842,7 @@ pub(crate) fn prepare_html_for_frame(
     registry: types::ComponentRegistry,
 ) -> Document {
     prepare_html_for_frame_with_resource_scheduler(
-        html, base_url, viewport_width, viewport_height, registry, None,
+        html, base_url, viewport_width, viewport_height, registry, None, MarkupKind::Html, None,
     )
 }
 
@@ -5654,11 +5853,13 @@ pub(crate) fn prepare_html_for_frame_with_resource_scheduler(
     viewport_height: f32,
     registry: types::ComponentRegistry,
     resource_stylesheet_scheduler: Option<ResourceStylesheetScheduler>,
+    markup: MarkupKind,
+    svg_paint: Option<svg::paint_fetch::SvgPaintNavigation>,
 ) -> Document {
-    load_html_with_resource_loaders_and_initial_layout(
+    load_markup_with_initial_layout_and_svg_paint(
         html, base_url, viewport_width, viewport_height, registry, None,
         None, None, None, true, true, true, std::time::Duration::ZERO, false,
-        resource_stylesheet_scheduler,
+        resource_stylesheet_scheduler, markup, svg_paint,
     )
 }
 
@@ -5678,6 +5879,34 @@ fn load_html_with_resource_loaders_and_initial_layout(
     css_wait: std::time::Duration,
     initial_layout: bool,
     resource_stylesheet_scheduler: Option<ResourceStylesheetScheduler>,
+    markup: MarkupKind,
+) -> Document {
+    load_markup_with_initial_layout_and_svg_paint(
+        html, base_url, viewport_width, viewport_height, registry, reuse,
+        stylesheet_loader, streaming_stylesheet_loader, image_loader, load_images,
+        load_external_stylesheets, use_cached_external_stylesheets, css_wait, initial_layout,
+        resource_stylesheet_scheduler, markup, None,
+    )
+}
+
+fn load_markup_with_initial_layout_and_svg_paint(
+    html: &str,
+    base_url: &str,
+    viewport_width: f32,
+    viewport_height: f32,
+    registry: types::ComponentRegistry,
+    mut reuse: Option<&mut Renderer>,
+    stylesheet_loader: Option<StylesheetLoader>,
+    streaming_stylesheet_loader: Option<StreamingStylesheetLoader>,
+    image_loader: Option<ImageLoader>,
+    load_images: bool,
+    load_external_stylesheets: bool,
+    use_cached_external_stylesheets: bool,
+    css_wait: std::time::Duration,
+    initial_layout: bool,
+    resource_stylesheet_scheduler: Option<ResourceStylesheetScheduler>,
+    markup: MarkupKind,
+    svg_paint: Option<svg::paint_fetch::SvgPaintNavigation>,
 ) -> Document {
     use std::sync::{
         Arc,
@@ -5698,9 +5927,14 @@ fn load_html_with_resource_loaders_and_initial_layout(
         use_cached_external_stylesheets && resource_stylesheet_scheduler.is_none();
     let mut scheduled_stylesheets = std::collections::HashSet::<String>::new();
 
-    let t0 = std::time::Instant::now();
-    let mut doc =
-        crate::html::public_api::parse_html_with_resource_hooks_defer_cascade(html, base_url, resource_base, move |tag, attrs| {
+    // Inline `<style>` sheets fetch their `@import` prefix with the same
+    // loader (css-cascade-5 §2.1; WPT `grid-lanes/intrinsic-sizing/*` import
+    // a support sheet from an inline style).
+    let import_loader = load_external_stylesheets.then(|| stylesheet_loader.clone());
+    let log_load_timing = crate::profile::is_enabled();
+    let parse_started = std::time::Instant::now();
+    // One `<link rel=stylesheet>` hook for both kinds of document.
+    let hook = move |tag: &str, attrs: &crate::dom::attrs::AttrMap| {
             if tag == "link"
                 && attrs
                     .get("rel")
@@ -5735,7 +5969,7 @@ fn load_html_with_resource_loaders_and_initial_layout(
                     // this fallback must not wait on another owner's result.
                     let cache_parsed = false;
                     spawn_css_resource_task(move || {
-                        let t = std::time::Instant::now();
+                        let css_started = log_load_timing.then(std::time::Instant::now);
                         let loaded = load_stylesheet_cached(
                             cache_key,
                             abs.clone(),
@@ -5770,29 +6004,37 @@ fn load_html_with_resource_loaders_and_initial_layout(
                             };
                             let _ = sender.send(update);
                         }
-                        eprintln!(
-                            "  CSS done:  {} ({:.0}ms, {} bytes)",
-                            abs,
-                            t.elapsed().as_millis(),
-                            loaded.text_len
-                        );
+                        if let Some(started) = css_started {
+                            eprintln!("  CSS done:  {} ({:.0}ms, {} bytes)",
+                                abs, started.elapsed().as_millis(), loaded.text_len);
+                        }
                     });
                 }
             }
-        });
+    };
+    let mut doc = match markup {
+        MarkupKind::Html => crate::html::public_api::parse_html_with_resource_hooks_defer_cascade(html, base_url, resource_base, hook),
+        MarkupKind::Svg => crate::html::public_api::parse_svg_document_with_resource_hooks_defer_cascade(html, base_url, resource_base, hook),
+    };
+    let print_media_size = reuse.as_deref_mut()
+        .and_then(|renderer| renderer.layout_engine().paged.map(|setup| setup.size));
+    doc.stylesheet.set_print_media_size(print_media_size);
     doc.preserve_stylesheet_document_order = true;
     if !initial_layout {
         doc.viewport_w = viewport_width;
         doc.viewport_h = viewport_height;
     }
-    eprintln!("Parse: {:.0}ms", t0.elapsed().as_millis());
-    crate::profile::record(crate::profile::Phase::HtmlParse, t0.elapsed());
+    let parse_elapsed = parse_started.elapsed();
+    if log_load_timing {
+        eprintln!("Parse: {:.0}ms", parse_elapsed.as_millis());
+    }
+    crate::profile::record(crate::profile::Phase::HtmlParse, parse_elapsed);
     drop(css_tx); // close sender so rx.iter() terminates after all threads finish
 
     // Collect fetched stylesheets. Browser hosts that want progressive first
     // paint can pass zero here; deterministic/headless paths keep the legacy
     // short wait so screenshots include fast stylesheets.
-    let t1 = std::time::Instant::now();
+    let css_wait_started = log_load_timing.then(std::time::Instant::now);
     let expected_count = css_idx.load(std::sync::atomic::Ordering::SeqCst);
     let mut css_results: Vec<types::PendingStylesheetResult> = Vec::new();
     let mut css_finished = expected_count == 0;
@@ -5813,17 +6055,11 @@ fn load_html_with_resource_loaders_and_initial_layout(
             }
         }
     }
-    eprintln!(
-        "CSS wait: {:.0}ms ({} fragments, {} sheets{})",
-        t1.elapsed().as_millis(),
-        css_results.len(),
-        expected_count,
-        if css_finished {
-            " complete"
-        } else {
-            " pending"
-        }
-    );
+    if let Some(started) = css_wait_started {
+        let state = if css_finished { "complete" } else { "pending" };
+        eprintln!("CSS wait: {:.0}ms ({} fragments, {} sheets {state})",
+            started.elapsed().as_millis(), css_results.len(), expected_count);
+    }
     let has_pending_css = !css_finished;
     if !doc.document_stylesheets.is_empty() {
         let mut fetched_map: std::collections::HashMap<String, crate::css::Stylesheet> =
@@ -5867,16 +6103,29 @@ fn load_html_with_resource_loaders_and_initial_layout(
                 }
             }
         }
-        doc.stylesheet = crate::css::ua_stylesheet();
-        for (idx, ds) in doc.document_stylesheets.iter().enumerate() {
+        // The document's mode selects the UA sheet (quirks UA rules and the
+        // unitless length quirk for author rules).
+        doc.stylesheet = crate::css::ua_sheet::ua_stylesheet_for_mode(doc.quirks);
+        doc.stylesheet.set_print_media_size(print_media_size);
+        // cssom-1 §6.2: sheets cascade in tree order of their owners, which
+        // differs from slot order once a DOM-created owner (an inline
+        // `<svg>`'s `<style>`) sits before a parser one.
+        for idx in doc.author_slot_cascade_order() {
+            let ds = &doc.document_stylesheets[idx];
             match ds {
                 crate::types::DocumentStylesheet::Inline { css, media } => {
-                    if !crate::css::media_query::evaluate_media_for_device_pixel_ratio(
-                        media, doc.viewport_w, doc.viewport_h, doc.device_pixel_ratio,
-                    ) {
+                    if !doc.stylesheet_media_matches(media) {
                         continue;
                     }
-                    let sheet = parsed_inline_stylesheet(css, &doc.base_url);
+                    let sheet = match &import_loader {
+                        Some(loader) if complete_css_units(&css::parser::strip_css_comments(css)).into_iter()
+                            .any(|unit| css_import_target(unit.trim()).is_some()) =>
+                            std::sync::Arc::new(parse_complete_stylesheet(css, &doc.base_url,
+                                &css::MediaConditions::default(), loader)),
+                        _ => parsed_inline_stylesheet(css, &doc.base_url),
+                    };
+                    // A prelude-less `@scope` scopes to the owner's parent.
+                    let sheet = doc.scope_inline_slot_sheet(idx, sheet);
                     doc.stylesheet.append_fragment((*sheet).clone());
                     doc.inline_stylesheet_cache.insert(
                         idx,
@@ -5888,9 +6137,7 @@ fn load_html_with_resource_loaders_and_initial_layout(
                     );
                 }
                 crate::types::DocumentStylesheet::Linked { href, media } => {
-                    if !crate::css::media_query::evaluate_media_for_device_pixel_ratio(
-                        media, doc.viewport_w, doc.viewport_h, doc.device_pixel_ratio,
-                    ) {
+                    if !doc.stylesheet_media_matches(media) {
                         continue;
                     }
                     let abs = resolve_css_url(base_url, href);
@@ -5946,26 +6193,25 @@ fn load_html_with_resource_loaders_and_initial_layout(
 
     // Re-run cascade with the real viewport so @media queries (min-width, max-width, etc.)
     // are evaluated against the actual window size rather than the default vw=0, vh=0.
-    let t2 = std::time::Instant::now();
+    let cascade_started = log_load_timing.then(std::time::Instant::now);
     doc.stylesheet
         .resolve_variables_for_viewport(viewport_width, viewport_height);
     doc.stylesheet.rebuild_index();
-    eprintln!("  Cascade start ({} rules)...", doc.stylesheet.rules.len());
     // ⛔ No cascade here. `layout()` runs one itself — a better one, with the
     // hover chain and focus — whenever the engine has not cascaded at this
     // viewport or the DOM is style-dirty, which is always true on a first
     // load. Running one here too meant every page load cascaded TWICE.
-    eprintln!(
-        "  Cascade: {:.0}ms (deferred to layout)",
-        t2.elapsed().as_millis()
-    );
+    if let Some(started) = cascade_started {
+        eprintln!("  Cascade start ({} rules)...", doc.stylesheet.rules.len());
+        eprintln!("  Cascade: {:.0}ms (deferred to layout)", started.elapsed().as_millis());
+    }
 
     // Resolve <picture> elements with real viewport dimensions before image fetching
     let base = doc.base_url.clone();
     html::resolve_picture_elements(&mut doc.root, &base, viewport_width, viewport_height);
 
     if initial_layout {
-        let t3 = std::time::Instant::now();
+        let layout_started = log_load_timing.then(std::time::Instant::now);
         let mut owned = reuse.is_none().then(Renderer::new);
         let renderer: &mut Renderer = match reuse {
             Some(r) => r,
@@ -5978,11 +6224,13 @@ fn load_html_with_resource_loaders_and_initial_layout(
             engine.viewport_h = viewport_height;
             engine.layout(&mut doc, viewport_width);
         }
-        eprintln!("  Layout: {:.0}ms", t3.elapsed().as_millis());
+        if let Some(started) = layout_started {
+            eprintln!("  Layout: {:.0}ms", started.elapsed().as_millis());
+        }
     }
 
     if load_images {
-        start_async_image_fetches_with_loader(&mut doc, image_loader);
+        start_async_image_fetches_with_loader(&mut doc, image_loader, svg_paint);
     } else {
         apply_ready_cached_images(&mut doc);
     }
@@ -6000,7 +6248,22 @@ fn load_html_with_resource_loaders_and_initial_layout(
 pub fn restart_async_image_fetches(doc: &mut types::Document) {
     doc.pending_images = None;
     doc.images_in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    start_async_image_fetches_with_loader(doc, None);
+    start_async_image_fetches_with_loader(doc, None, None);
+}
+
+/// The non-streaming document's device pixel ratio changed (a window moved
+/// to a denser display): media queries are re-evaluated and image requests
+/// rescanned, so `image-set()` backgrounds, masks, generated images and
+/// `srcset` pick the option for the new density (css-images-4 §4.2) and
+/// decode it on the next `poll_pending_images`. `EngineFrame` has its own
+/// `set_device_pixel_ratio`. Returns whether the ratio changed.
+pub fn set_document_device_pixel_ratio(doc: &mut types::Document, ratio: f32) -> bool {
+    let (width, height) = (doc.viewport_w, doc.viewport_h);
+    if !doc.apply_device_pixel_ratio(ratio, width, height) {
+        return false;
+    }
+    restart_async_image_fetches(doc);
+    true
 }
 
 pub fn restart_async_image_fetches_with_loader(
@@ -6009,7 +6272,7 @@ pub fn restart_async_image_fetches_with_loader(
 ) {
     doc.pending_images = None;
     doc.images_in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    start_async_image_fetches_with_loader(doc, Some(loader));
+    start_async_image_fetches_with_loader(doc, Some(loader), None);
 }
 
 fn start_async_image_fetches_with_loader(
@@ -6017,8 +6280,10 @@ fn start_async_image_fetches_with_loader(
     loader: Option<
         std::sync::Arc<dyn Fn(&str) -> Option<html::DecodedImage> + Send + Sync + 'static>,
     >,
+    paint: Option<svg::paint_fetch::SvgPaintNavigation>,
 ) {
     types::reconcile_content_images(&mut doc.root, &doc.base_url);
+    resolve_generated_image_sources(doc);
     let mut pending: Vec<(u32, Vec<usize>, types::PendingImageTarget, String)> = Vec::new();
     collect_remote_images(
         &doc.root,
@@ -6029,7 +6294,13 @@ fn start_async_image_fetches_with_loader(
         &mut Vec::new(),
         &mut pending,
     );
-    if pending.is_empty() {
+    collect_detached_element_images(doc, &mut pending);
+    let paint = paint.and_then(|context| {
+        let owner = &doc.root;
+        let sources = owner.svg_document.as_deref()?.pending_cors_gradient_urls(&doc.base_url, &context.origin);
+        (!sources.is_empty()).then_some((owner.node_id, sources, context))
+    });
+    if pending.is_empty() && paint.is_none() {
         return;
     }
 
@@ -6093,13 +6364,33 @@ fn start_async_image_fetches_with_loader(
             async_pending.push((node_id, path, target, url));
         }
     }
-    if async_pending.is_empty() {
+    if async_pending.is_empty() && paint.is_none() {
         return;
     }
 
     let (tx, rx) = std::sync::mpsc::channel::<types::PendingImageResult>();
     let in_flight = doc.images_in_flight.clone();
-    in_flight.store(async_pending.len(), std::sync::atomic::Ordering::SeqCst);
+    let gradient_count = paint.as_ref().map_or(0, |(_, sources, _)| sources.len());
+    in_flight.store(async_pending.len() + gradient_count, std::sync::atomic::Ordering::SeqCst);
+    if let Some((owner, sources, context)) = paint {
+        for source in sources {
+            let sender = tx.clone();
+            let counter = in_flight.clone();
+            let client = context.client.clone();
+            let origin = context.origin.clone();
+            let wake = context.wake.clone();
+            spawn_image_resource_task(move || {
+                let in_flight = ResourceInFlightGuard(counter);
+                if let Some(gradient) = client.load(source, origin) {
+                    let _ = sender.send(types::PendingImageResult::SvgPaint {
+                        owner, gradient: Box::new(gradient),
+                    });
+                }
+                drop(in_flight);
+                if let Some(wake) = wake { wake(); }
+            });
+        }
+    }
 
     for (node_id, path, target, url) in async_pending {
         let sender = tx.clone();
@@ -6108,6 +6399,9 @@ fn start_async_image_fetches_with_loader(
         spawn_image_resource_task(move || {
             let _in_flight = ResourceInFlightGuard(counter);
             let result = cached_decoded_image_result_from_option_loader(&url, loader.as_deref());
+            let result = if target == types::PendingImageTarget::SvgReference {
+                result.map(|decoded| attach_nested_svg_references(decoded, &url, loader.as_deref()))
+            } else { result };
             let event = match result {
                 Ok(decoded) => types::PendingImageResult::Loaded {
                     node_id,
@@ -6130,8 +6424,54 @@ fn start_async_image_fetches_with_loader(
     doc.pending_images = Some(rx);
 }
 
+/// A referenced SVG document (`<use href="file.svg#id">`, an external
+/// paint server or marker) with its own external references attached,
+/// fetched with it on the resource worker: the document loop polls one
+/// level of results and does not rescan, so a symbol that `<use>`s or
+/// images another file would otherwise stay empty (WPT svg/struct
+/// `use-external-resource-nested-symbol`, `-nested-image`). Four levels at
+/// most; a reference that fails to load stays unattached.
+fn attach_nested_svg_references(
+    decoded: html::DecodedImage,
+    url: &str,
+    loader: Option<&(dyn Fn(&str) -> Option<html::DecodedImage> + Send + Sync + 'static)>,
+) -> html::DecodedImage {
+    attach_nested_svg_references_with(decoded, url,
+        |source| cached_decoded_image_result_from_option_loader(source, loader).ok())
+}
+
+fn attach_nested_svg_references_with(
+    decoded: html::DecodedImage, url: &str, load: impl Fn(&str) -> Option<html::DecodedImage>,
+) -> html::DecodedImage {
+    let html::DecodedImage::SvgDocument(mut document, width, height) = decoded else { return decoded };
+    let base = url.split('#').next().unwrap_or(url).to_owned();
+    for _ in 0..4 {
+        let pending = document.pending_external_resources(&base);
+        let mut attached = false;
+        for nested in pending {
+            if let Some(resource) = load(&nested) {
+                attached |= std::sync::Arc::make_mut(&mut document).attach_external_resource(&nested, &base, resource);
+            }
+        }
+        if !attached { break; }
+    }
+    html::DecodedImage::SvgDocument(document, width, height)
+}
+
+/// Images the cascade generated after parsing (list markers from
+/// `list-style-image`, counter symbols) have only a `src`; without a
+/// `resolved_src` the collector requests them as fallbacks only, which
+/// `element_image_result_is_current` rejects for counter symbols, so no
+/// marker image ever painted through this path (`EngineFrame` resolves them
+/// in `schedule_document_images`).
+fn resolve_generated_image_sources(doc: &mut types::Document) {
+    html::reselect_image_sources_for_device_pixel_ratio(
+        &mut doc.root, &doc.base_url, doc.viewport_w, doc.viewport_h, doc.device_pixel_ratio);
+}
+
 fn apply_ready_cached_images(doc: &mut types::Document) {
     types::reconcile_content_images(&mut doc.root, &doc.base_url);
+    resolve_generated_image_sources(doc);
     let mut pending: Vec<(u32, Vec<usize>, types::PendingImageTarget, String)> = Vec::new();
     collect_remote_images(
         &doc.root,
@@ -6155,6 +6495,8 @@ fn apply_ready_cached_images(doc: &mut types::Document) {
             match target {
                 types::PendingImageTarget::ContentImage => {
                     if types::content_image_result_is_current(node, &url, &base_url) {
+                        let decoded = crate::images::unoriented_for_style(node, &decoded, &url, &base_url)
+                            .unwrap_or(decoded);
                         node.content_image.as_mut().unwrap().set_decoded(decoded);
                     }
                 }
@@ -6164,7 +6506,7 @@ fn apply_ready_cached_images(doc: &mut types::Document) {
                     {
                         std::sync::Arc::make_mut(owner).attach_external_resource(&url, &base_url, decoded.clone());
                     }
-                    if node.content_image.is_none() && let Some(owner) = node.svg_document.as_mut()
+                    if node.content_image.is_none() && let Some(owner) = node.svg_document.as_deref_mut()
                     {
                         owner.attach_external_resource(&url, &base_url, decoded);
                     }
@@ -6175,6 +6517,8 @@ fn apply_ready_cached_images(doc: &mut types::Document) {
                     {
                         continue;
                     }
+                    let decoded = crate::images::unoriented_for_style(node, &decoded, &url, &base_url)
+                        .unwrap_or(decoded);
                     html::set_decoded_image_on_node(node, decoded);
                 }
                 types::PendingImageTarget::Background => {
@@ -6204,8 +6548,116 @@ fn apply_ready_cached_images(doc: &mut types::Document) {
                         &base_url,
                     );
                 }
+                // The decoded-image cache already holds the pixels.
+                types::PendingImageTarget::ShapeOutside | types::PendingImageTarget::FirstLine
+                | types::PendingImageTarget::PaintInput | types::PendingImageTarget::Cursor => {}
             }
         }
+    }
+}
+
+/// HTML §4.8.7: the document an `<object>` (or `<embed>`) whose data is an
+/// SVG resource shows, loaded as a standalone SVG document (its outermost
+/// `<svg>` the document element; `load_svg_reusing`), sized to the host's
+/// content box. The resource comes through the same URL resolution and
+/// fetch the host's image fetch uses (data:, local file, or http(s)).
+/// `None` when the host shows no SVG resource or it cannot be read.
+/// `present_embedded_svg_document` puts a changed document back.
+pub fn load_embedded_svg_document(doc: &types::Document, host: u32, renderer: &mut Renderer) -> Option<types::Document> {
+    let node = doc.get_node(host)?;
+    let src = node.typed_svg_object_source().or_else(|| node.embedded_image_source())?;
+    let (w, h) = (node.layout.content_rect.w.round().max(1.0), node.layout.content_rect.h.round().max(1.0));
+    let url = crate::images::resolve_url(src, &doc.base_url);
+    let (bytes, navigation_url) = if url.starts_with("data:") {
+        (crate::images::image_data_url_bytes(&url)?, None)
+    } else if url.starts_with("http://") || url.starts_with("https://") {
+        // The fetch result does not yet carry the last response URL.
+        (crate::loading::fetch_bytes(&url).ok()?, None)
+    } else {
+        let resource = url.split(['#', '?']).next().unwrap_or(&url);
+        let canonical = crate::loading::local_resource_path(resource).ok()?.canonicalize().ok()?;
+        let actual_url = reqwest::Url::from_file_path(&canonical).ok().map(|url| url.to_string());
+        (std::fs::read(canonical).ok()?, actual_url)
+    };
+    let markup = String::from_utf8(bytes).ok()?;
+    let markup = markup.trim_start_matches('\u{feff}');
+    if !markup.contains("<svg") { return None; }
+    let base = if url.contains("://") || url.starts_with("data:") {
+        url.clone()
+    } else {
+        let path = std::path::Path::new(url.split(['#', '?']).next().unwrap_or(&url));
+        format!("file://{}/", path.parent().map(|dir| dir.display().to_string()).unwrap_or_default())
+    };
+    let mut nested = renderer.load_svg_document_with_base(markup, &base, w, h);
+    // Preserve the actual local file used for same-origin DOM checks, independently of the base URL.
+    nested.navigation_url = navigation_url;
+    nested.document_element().is_some_and(|root| nested.tag_name(root) == Some("svg")).then_some(nested)
+}
+
+/// HTML §4.8.7: an `<object>` whose data is an SVG document shows that
+/// document (its `contentDocument`, an XML document whose element is the
+/// outermost `<svg>`) as its image, sized by the document's natural size
+/// (css-images-3 §5.1 then applies `object-fit`). After `content` changed,
+/// its current tree becomes the host's image: serialized from the DOM and
+/// decoded as a fetched SVG resource is, keeping the host's resource URL
+/// for relative references; the host is marked for relayout, as its
+/// natural size may have changed. False when the host is gone or `content`
+/// has no `<svg>` document element.
+pub fn present_embedded_svg_document(doc: &mut types::Document, host: u32, content: &types::Document) -> bool {
+    let Some(root) = content.document_element().and_then(|root| content.get_node(root)) else { return false };
+    if root.tag != "svg" { return false; }
+    let markup = crate::svg::build_inline_svg_source_from_node(root).markup;
+    let Some(decoded) = crate::images::decode_image_bytes_ex(markup.as_bytes()) else { return false };
+    let Some(node) = doc.get_box_by_id_mut(host) else { return false };
+    html::set_decoded_image_on_node(node, decoded);
+    dom::mark_layout_dirty(node);
+    dom::propagate_dirty_to_root(&mut doc.root, host);
+    true
+}
+
+/// HTML §4.8.4.3: an `<img>` updates its image data whether or not it is
+/// connected, so a `new Image()` or an `<img>` inside a detached subtree (a
+/// node built by `innerHTML` and not inserted yet) fetches its source too.
+/// Only element images: CSS images of a detached subtree are not rendered.
+/// The requests carry no path; a result applies by node id (the pending
+/// nodes are searched too), and one whose node is gone applies nowhere.
+/// Shared by `start_async_image_fetches_with_loader` and the frame's
+/// `schedule_document_images`.
+pub(crate) fn collect_detached_element_images(
+    doc: &types::Document,
+    pending: &mut Vec<(u32, Vec<usize>, types::PendingImageTarget, String)>,
+) {
+    fn walk(node: &types::WebCore, doc: &types::Document,
+        pending: &mut Vec<(u32, Vec<usize>, types::PendingImageTarget, String)>) {
+        if node.tag == "img" && node.image_data.is_none() && node.svg_document.is_none() && !node.image_load_failed {
+            let preferred = if !node.resolved_src.is_empty() {
+                Some(node.resolved_src.clone())
+            } else {
+                html::image_srcset_source(node).and_then(|srcset| {
+                    html::parse_srcset_url_for(srcset, node.attributes.get("sizes").map(String::as_str),
+                        doc.viewport_w, doc.viewport_h, doc.device_pixel_ratio)
+                        .map(|candidate| html::resolve_url(&candidate, &doc.base_url))
+                })
+            };
+            let request = match preferred {
+                Some(url) => Some((types::PendingImageTarget::Element, url)),
+                None => html::image_fallback_source(node)
+                    .map(|raw| (types::PendingImageTarget::ElementFallback, html::resolve_url(raw, &doc.base_url))),
+            };
+            if let Some((target, url)) = request
+                && is_async_image_url(&url)
+                && !pending.iter().any(|(id, _, _, candidate)| *id == node.node_id && *candidate == url)
+            {
+                pending.push((node.node_id, Vec::new(), target, url));
+            }
+        }
+        for child in &node.children {
+            walk(child, doc, pending);
+        }
+    }
+    // Template contents fragments live in their own store, never here.
+    for node in doc.pending_nodes.values() {
+        walk(node, doc, pending);
     }
 }
 
@@ -6220,8 +6672,15 @@ fn collect_remote_images(
 ) {
     let preexisting = pending.len();
     let mut shadow_seen = false;
+    // css-backgrounds-3 §2.11.1/§2.11.2: the canvas background's source
+    // (the root, or the body it propagates from; the same element paint
+    // picks) paints the whole canvas whatever its box size, so a
+    // zero-height root (an empty body) still needs its images (WPT
+    // compositing `root-element-background-image-transparency-*`).
+    let canvas_source = path.is_empty().then(|| renderer::Renderer::canvas_background_source(node)
+        .map(|source| source.node_id)).flatten();
     collect_remote_images_inner(node, base_url, viewport_w, viewport_h, device_pixel_ratio,
-        path, pending, preexisting, &mut shadow_seen);
+        path, pending, preexisting, &mut shadow_seen, canvas_source);
 }
 
 fn collect_remote_images_inner(
@@ -6234,25 +6693,196 @@ fn collect_remote_images_inner(
     pending: &mut Vec<(u32, Vec<usize>, types::PendingImageTarget, String)>,
     preexisting: usize,
     shadow_seen: &mut bool,
+    canvas_source: Option<u32>,
 ) {
     // Light-tree paths are unique. Only caller-supplied requests and this
     // node's requests can collide until a shadow walk reuses a host path.
     let node_start = pending.len();
     let prefix_end = if *shadow_seen { node_start } else { preexisting };
     collect_node_remote_images(node, base_url, viewport_w, viewport_h, device_pixel_ratio,
-        path, pending, prefix_end, node_start);
+        path, pending, prefix_end, node_start, canvas_source);
     if let Some(shadow) = node.shadow_root.as_ref() {
         for child in &shadow.children {
             *shadow_seen = true;
             collect_remote_images_inner(child, base_url, viewport_w, viewport_h,
-                device_pixel_ratio, path, pending, preexisting, shadow_seen);
+                device_pixel_ratio, path, pending, preexisting, shadow_seen, canvas_source);
         }
     }
     for (i, child) in node.children.iter().enumerate() {
         path.push(i);
         collect_remote_images_inner(child, base_url, viewport_w, viewport_h,
-            device_pixel_ratio, path, pending, preexisting, shadow_seen);
+            device_pixel_ratio, path, pending, preexisting, shadow_seen, canvas_source);
         path.pop();
+    }
+}
+
+/// css-shapes-1 §6: a float's `shape-outside: url(…)` image, unless it is
+/// the float's own `src` or first background (already decoded) or a `data:`
+/// URL (decoded by float layout). Its pixels stay in the decoded-image cache.
+#[inline(never)]
+pub(crate) fn push_shape_outside_image(node: &types::WebCore, base_url: &str, path: &[usize],
+    pending: &mut Vec<(u32, Vec<usize>, types::PendingImageTarget, String)>) {
+    if node.style.box_.float == types::Float::None { return }
+    let Some(raw) = layout::shape_outside_url(&node.style.shape_outside) else { return };
+    if raw.starts_with("data:") { return }
+    let resolved = html::resolve_url(raw, base_url);
+    images::cache::register_shape_image_url(raw, &resolved);
+    // css-shapes-1 §6: a cross-origin image is fetched in CORS mode, even
+    // when the float's own `src` or background already decoded it in
+    // no-cors mode (`frame::schedule_streamed_image`); until that fetch
+    // allows it, `shape-outside` acts as `none` (`layout::image_float_shape`).
+    if loading::is_cross_origin(&resolved, base_url) {
+        images::cache::register_cross_origin_shape_image(&resolved);
+        if images::cache::shape_image_cors_state(&resolved).flatten().is_none() {
+            pending.push((node.node_id, path.to_vec(), types::PendingImageTarget::ShapeOutside, resolved));
+        }
+        return;
+    }
+    let own = node.attributes.get("src").map(|src| html::resolve_url(src, base_url));
+    let background = (!node.style.background.background_image_url.is_empty())
+        .then(|| html::resolve_url(&node.style.background.background_image_url, base_url));
+    if own.as_deref() == Some(resolved.as_str()) || background.as_deref() == Some(resolved.as_str())
+        || cached_decoded_image_ready(&resolved).is_some() {
+        return;
+    }
+    pending.push((node.node_id, path.to_vec(), types::PendingImageTarget::ShapeOutside, resolved));
+}
+
+/// css-pseudo-4 §3.1: the `url()` background layers of a block's
+/// `::first-line` style, remote, `data:` or local alike. Paint only reads
+/// them from the decoded-image cache
+/// (`display_list_builder::push_first_line_background`).
+#[inline(never)]
+pub(crate) fn push_first_line_images(node: &types::WebCore, base_url: &str, path: &[usize],
+    device_pixel_ratio: f32,
+    pending: &mut Vec<(u32, Vec<usize>, types::PendingImageTarget, String)>) {
+    let Some(first) = node.style.first_line_style.as_deref()
+        .or(node.layout.propagated_first_line().map(|style| style.as_ref())) else { return };
+    if first.background.background_image_url.is_empty()
+        && first.rare().additional_background_layers.is_empty() { return }
+    let top = css::property_defs::background_layer_from_style(first);
+    for layer in std::iter::once(&top).chain(first.rare().additional_background_layers.iter()) {
+        if layer.gradient_type != types::GradientType::None { continue }
+        let raw = layer.image_url_for_dpr(device_pixel_ratio);
+        if raw.is_empty() { continue }
+        push_paint_input(node, html::resolve_url(&raw, base_url), path, types::PendingImageTarget::FirstLine, pending);
+    }
+}
+
+/// The images paint reads by URL with no node holding their pixels
+/// (`PendingImageTarget::PaintInput`), remote, `data:` or local alike. They
+/// decode on the resource workers into the decoded-image cache, where paint
+/// and layout only look them up (`images::paint_image_ready`,
+/// `images::cross_fade_natural_size`):
+/// - css-images-4 §2.6: the inputs of `cross-fade()` background layers and
+///   of a `cross-fade()` replacing the box (`content`);
+/// - css-backgrounds-3 §6.1: the `border-image-source` (its `image-set()`
+///   option for the device pixel ratio);
+/// - css-lists-3 §3: the list marker's image (`::marker { content }` or
+///   `list-style-image`) that `build_list_marker` paints.
+/// Nodes without any pay a few empty-field tests.
+#[inline(never)]
+pub(crate) fn push_paint_inputs(node: &types::WebCore, base_url: &str, path: &[usize],
+    device_pixel_ratio: f32, pending: &mut Vec<(u32, Vec<usize>, types::PendingImageTarget, String)>) {
+    let border = node.style.border.border_image_source.trim();
+    if !border.is_empty() && border != "none" {
+        let url = if css::value_parse::is_image_set_source(border) {
+            css::property_defs::image_set_choice_for_device_pixel_ratio(border, device_pixel_ratio).map(|(url, _)| url)
+        } else {
+            css::extract_url(border)
+        };
+        if let Some(url) = url.filter(|url| !url.is_empty()) {
+            push_paint_input(node, html::resolve_url(&url, base_url), path, types::PendingImageTarget::PaintInput, pending);
+        }
+    }
+    let marker_content = node.style.marker_style.as_deref().and_then(|style| match style.rare().content_template.as_slice() {
+        [types::GeneratedContentPart::Image(url)] => Some(url.as_str()),
+        _ => None,
+    });
+    if marker_content.is_some() || !node.style.text.list_style_image.is_empty() {
+        let (source, _) = css::value_parse::list_style_image_source(&node.style.text.list_style_image);
+        let url = marker_content.unwrap_or(source.as_ref());
+        if !url.is_empty() && !css::value_parse::is_gradient_image_source(url) {
+            push_paint_input(node, html::resolve_url(url, base_url), path, types::PendingImageTarget::PaintInput, pending);
+        }
+    }
+    push_external_svg_references(node, base_url, path, pending);
+    let rare = node.style.rare();
+    let content = images::content_cross_fade(node);
+    let fades = rare.background_cross_fade.iter()
+        .chain(rare.additional_background_layers.iter().filter_map(|layer| layer.cross_fade.as_ref()))
+        .chain(content.iter());
+    for fade in fades {
+        for (_, item) in &fade.items {
+            let css::property_defs::CrossFadeItem::Url(raw) = item else { continue };
+            if raw.is_empty() { continue }
+            push_paint_input(node, html::resolve_url(raw, base_url), path, types::PendingImageTarget::PaintInput, pending);
+        }
+    }
+}
+
+/// The other SVG documents an element's `filter: url(doc.svg#id)`,
+/// `clip-path: url(doc.svg#id)` or (on an SVG element) `filter` attribute
+/// names: queued as paint inputs, so paint and hit testing find them in the
+/// decoded-image cache (`display_list_builder::external_filter_document`)
+/// and never read or decode during a build. Same-document references
+/// resolve against the page's own SVG and are skipped.
+#[inline(never)]
+fn push_external_svg_references(node: &types::WebCore, base_url: &str, path: &[usize],
+    pending: &mut Vec<(u32, Vec<usize>, types::PendingImageTarget, String)>) {
+    let mut push = |url: &str| {
+        let url = url.trim().trim_matches(|c| c == '"' || c == '\'');
+        let Some((resource, fragment)) = url.rsplit_once('#') else { return };
+        if resource.is_empty() || fragment.is_empty()
+            || images::same_document_mask_fragment(url, base_url).is_some() { return }
+        push_paint_input(node, html::resolve_url(resource, base_url), path, types::PendingImageTarget::PaintInput, pending);
+    };
+    for op in &node.style.effects.css_filter.ops {
+        if let types::FilterOp::Url(url) = op { push(url); }
+    }
+    let url_inner = |value: &str| -> Option<String> {
+        let value = value.trim();
+        let inner = value.get(..4).filter(|name| name.eq_ignore_ascii_case("url("))
+            .and(value.strip_suffix(')')).map(|inner| inner[4..].to_string());
+        inner
+    };
+    if let Some(inner) = node.style.effects.clip_path.source.as_deref().and_then(url_inner) {
+        push(&inner);
+    }
+    if node.svg_tree_path.is_some()
+        && let Some(inner) = node.attributes.get("filter").and_then(|value| url_inner(value)) {
+        push(&inner);
+    }
+}
+
+/// Queues one image that paint reads from the decoded-image cache by URL,
+/// unless it is already queued for this node. A `PaintInput` is queued even
+/// when another document already decoded it: its completion (immediate from
+/// the cache) is what relayouts a box whose natural size depends on it
+/// (a `cross-fade()` replacement laid out before the input was ready); the
+/// scheduler's request key keeps that to one completion per input. Other
+/// targets are skipped once decoded.
+fn push_paint_input(node: &types::WebCore, resolved: String, path: &[usize], target: types::PendingImageTarget,
+    pending: &mut Vec<(u32, Vec<usize>, types::PendingImageTarget, String)>) {
+    if !is_async_image_url(&resolved)
+        || (target != types::PendingImageTarget::PaintInput && cached_decoded_image_ready(&resolved).is_some())
+        || pending.iter().any(|(id, _, queued, url)| *id == node.node_id && *queued == target && *url == resolved) { return }
+    pending.push((node.node_id, path.to_vec(), target, resolved));
+}
+
+/// css-ui-4 §6.1: the `cursor` images of a node for the device pixel
+/// ratio (remote, `data:` or local), decoded into the decoded-image cache for
+/// `BrowserView::cursor_image_at`. Nodes with a keyword cursor pay one
+/// rare-field test.
+#[inline(never)]
+pub(crate) fn push_cursor_images(node: &types::WebCore, base_url: &str, path: &[usize],
+    device_pixel_ratio: f32,
+    pending: &mut Vec<(u32, Vec<usize>, types::PendingImageTarget, String)>) {
+    let Some(images) = node.style.rare().cursor_images.as_deref() else { return };
+    for candidate in css::property_defs::cursor_image_candidates(images, device_pixel_ratio) {
+        if candidate.url.is_empty() { continue }
+        push_paint_input(node, html::resolve_url(&candidate.url, base_url), path,
+            types::PendingImageTarget::Cursor, pending);
     }
 }
 
@@ -6268,8 +6898,10 @@ fn collect_node_remote_images(
     pending: &mut Vec<(u32, Vec<usize>, types::PendingImageTarget, String)>,
     prefix_end: usize,
     node_start: usize,
+    canvas_source: Option<u32>,
 ) {
-    let can_paint_resource = node_can_paint_resource(node);
+    let can_paint_resource = node_can_paint_resource(node)
+        || (canvas_source == Some(node.node_id) && node.style.text.visibility);
     if let Some(state) = node.content_image.as_ref() {
         if can_paint_resource && state.status == types::ContentImageStatus::Pending && !state.source.is_empty() {
             pending.push((node.node_id, path.clone(), types::PendingImageTarget::ContentImage, state.source.to_string()));
@@ -6280,7 +6912,9 @@ fn collect_node_remote_images(
             }
         }
     }
-    if can_paint_resource
+    // A zero-sized inline `<svg>` is still a resource container: its
+    // `feImage` sources feed CSS `filter: url()` references.
+    if (can_paint_resource || !matches!(node.used_display(), types::Display::None))
         && node.content_image.is_none()
         && let Some(document) = &node.svg_document
     {
@@ -6294,6 +6928,11 @@ fn collect_node_remote_images(
     {
         let raw = if node.tag == "video" {
             node.attributes.get("poster").map(|s| s.as_str())
+        } else if node.counter_symbol_image {
+            // A counter symbol image takes only its primary request
+            // (`element_image_result_is_current`); a fallback request for
+            // the same URL would also keep the primary from being queued.
+            None
         } else {
             html::image_fallback_source(node)
         };
@@ -6340,6 +6979,12 @@ fn collect_node_remote_images(
             ));
         }
     }
+    push_shape_outside_image(node, base_url, path, pending);
+    if can_paint_resource {
+        push_first_line_images(node, base_url, path, device_pixel_ratio, pending);
+        push_paint_inputs(node, base_url, path, device_pixel_ratio, pending);
+    }
+    push_cursor_images(node, base_url, path, device_pixel_ratio, pending);
     for (layer_index, layer) in node.style.rare().additional_mask_images.iter().enumerate() {
         if !can_paint_resource || layer.url.is_empty() {
             continue;
@@ -6372,7 +7017,7 @@ fn collect_node_remote_images(
     }
     if can_paint_resource
         && (!node.has_background_image(None) || node.style.rare().background_image_set_source.is_some())
-        && !node.style.background_image_url.is_empty()
+        && !node.style.background.background_image_url.is_empty()
     {
         let selected = node.style.background_image_url_for_dpr(device_pixel_ratio);
         let resolved = html::resolve_url(&selected, base_url);
@@ -6462,7 +7107,7 @@ mod remote_image_walk_tests {
         pending: &mut Vec<(u32, Vec<usize>, types::PendingImageTarget, String)>, dpr: f32,
     ) {
         collect_node_remote_images(node, "https://example.test/page.html", 320.0, 240.0,
-            dpr, path, pending, 0, 0);
+            dpr, path, pending, 0, 0, None);
         if let Some(shadow) = &node.shadow_root {
             for child in &shadow.children { original_walk(child, path, pending, dpr); }
         }
@@ -6561,7 +7206,7 @@ mod remote_image_walk_tests {
                 };
                 let host = doc.find_webcore_mut(id).unwrap();
                 let style = std::sync::Arc::make_mut(&mut host.style);
-                style.visibility = visible;
+                style.text.visibility = visible;
                 css::apply_property(style, "background-image", "url('/back.png'),url('/second.png')");
                 css::apply_property(style, "mask-image", "url('/mask.svg'),url('/second-mask.svg')");
                 let mut selected = image(100, "/fallback.png");
@@ -6601,7 +7246,7 @@ mod remote_image_walk_tests {
 }
 
 fn node_can_paint_resource(node: &types::WebCore) -> bool {
-    if matches!(node.used_display(), types::Display::None) || !node.style.visibility {
+    if matches!(node.used_display(), types::Display::None) || !node.style.text.visibility {
         return false;
     }
     let rect = node.layout.border_rect;
@@ -6613,9 +7258,13 @@ fn node_can_paint_resource(node: &types::WebCore) -> bool {
     if !has_layout || (rect.w > 0.0 && rect.h > 0.0) {
         return true;
     }
+    // Intrinsic dimensions are unknown until decoding starts. An auto-sized
+    // image can have zero width and height after its first layout.
     node.content_image.as_ref().is_some_and(|image|
         image.status == types::ContentImageStatus::Pending && !image.source.is_empty())
-        || node.is_image_element() && rect.w > 0.0 && image_source_is_known(node)
+        || node.is_image_element()
+        && image_source_is_known(node)
+        && (rect.w > 0.0 || (node.image_width == 0 && node.image_height == 0))
 }
 
 fn image_source_is_known(node: &types::WebCore) -> bool {
@@ -6646,6 +7295,20 @@ pub fn http_client() -> reqwest::blocking::Client {
     CLIENT.clone()
 }
 
+/// Build the shared HTTP clients on a background thread. Construction starts
+/// the transport runtime and reads system proxy and TLS settings; a view
+/// starts it at creation so its first navigation does not wait for it.
+pub fn prewarm_http_clients() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("webcore-http-init".into()).spawn(|| {
+            let _ = http_client();
+            let _ = http_client_lenient();
+            let _ = native_root_store();
+        });
+    });
+}
+
 /// Lenient client that accepts certs where the base domain (without www.)
 /// is in the SAN but the exact subdomain isn't — matches Chrome behaviour
 /// for shared-hosting certs.
@@ -6653,6 +7316,154 @@ pub fn http_client_lenient() -> reqwest::blocking::Client {
     static CLIENT: std::sync::LazyLock<reqwest::blocking::Client> =
         std::sync::LazyLock::new(|| build_http_client(true));
     CLIENT.clone()
+}
+
+pub(crate) fn http_error_message(error: &reqwest::Error) -> String {
+    use std::fmt::Write;
+    let category = if error.is_timeout() { "timeout" }
+        else if error.is_connect() { "connection" }
+        else if error.is_builder() { "request setup" }
+        else if error.is_body() { "response body" }
+        else { "request" };
+    let mut message = format!("{category}: {error}");
+    let mut source = std::error::Error::source(error);
+    // Preserve transport details without allowing an unbounded error chain.
+    for _ in 0..8 {
+        let Some(cause) = source else { break };
+        let _ = write!(message, ": {cause}");
+        source = cause.source();
+    }
+    message
+}
+
+#[cfg(test)]
+mod http_error_tests {
+    #[test]
+    fn http_error_message_preserves_request_setup_source() {
+        let error = reqwest::blocking::Client::new().get("http://[").build().unwrap_err();
+        let message = super::http_error_message(&error);
+        assert!(message.starts_with("request setup:"), "{message}");
+        let cause = std::error::Error::source(&error).unwrap().to_string();
+        assert!(message.contains(&cause), "{message}");
+        assert_ne!(message, error.to_string());
+    }
+
+    #[test]
+    fn http_error_message_preserves_refused_connection_source() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let client = reqwest::blocking::Client::builder().no_proxy()
+            .timeout(std::time::Duration::from_secs(2)).build().unwrap();
+        let error = client.get(format!("http://{address}/")).send().unwrap_err();
+        let message = super::http_error_message(&error);
+        assert!(message.starts_with("connection:"), "{message}");
+        let mut source = std::error::Error::source(&error);
+        let mut causes = 0;
+        while let Some(cause) = source {
+            assert!(message.contains(&cause.to_string()), "{message}");
+            causes += 1;
+            source = cause.source();
+        }
+        assert!(causes > 0);
+    }
+}
+
+/// Native trust roots, loaded once. Reading the platform store can take
+/// hundreds of milliseconds (the macOS keychain trust settings scan), so it
+/// runs on the prewarm thread and only a TLS handshake ever waits for it.
+fn native_root_store() -> &'static Result<std::sync::Arc<rustls::RootCertStore>, String> {
+    static ROOTS: std::sync::OnceLock<Result<std::sync::Arc<rustls::RootCertStore>, String>> =
+        std::sync::OnceLock::new();
+    ROOTS.get_or_init(|| {
+        let loaded = rustls_native_certs::load_native_certs();
+        let mut store = rustls::RootCertStore::empty();
+        let (valid, invalid) = store.add_parsable_certificates(loaded.certs);
+        if valid == 0 && invalid > 0 {
+            return Err(if loaded.errors.is_empty() {
+                "zero valid certificates found in native root store".to_string()
+            } else {
+                loaded.errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")
+            });
+        }
+        Ok(std::sync::Arc::new(store))
+    })
+}
+
+fn tls_crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    rustls::crypto::CryptoProvider::get_default().cloned()
+        .unwrap_or_else(|| std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+}
+
+/// WebPKI verification against the native roots, resolved at the first
+/// certificate check instead of at client construction.
+#[derive(Debug)]
+struct NativeRootsVerifier {
+    provider: std::sync::Arc<rustls::crypto::CryptoProvider>,
+    verifier: std::sync::OnceLock<Result<std::sync::Arc<rustls::client::WebPkiServerVerifier>, String>>,
+}
+
+impl NativeRootsVerifier {
+    fn verifier(&self) -> Result<&std::sync::Arc<rustls::client::WebPkiServerVerifier>, rustls::Error> {
+        self.verifier.get_or_init(|| {
+            let roots = native_root_store().clone()?;
+            rustls::client::WebPkiServerVerifier::builder_with_provider(roots, self.provider.clone())
+                .build().map_err(|error| error.to_string())
+        }).as_ref().map_err(|error| rustls::Error::General(error.clone()))
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for NativeRootsVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp_response: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        self.verifier()?.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss,
+            &self.provider.signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss,
+            &self.provider.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// reqwest's rustls configuration (provider, all versions, SNI, h2 then
+/// http/1.1 ALPN) with root loading deferred to the first handshake.
+fn verified_tls_config() -> rustls::ClientConfig {
+    let provider = tls_crypto_provider();
+    let mut config = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(rustls::ALL_VERSIONS)
+        .expect("rustls protocol versions")
+        .dangerous()
+        .with_custom_certificate_verifier(std::sync::Arc::new(NativeRootsVerifier {
+            provider, verifier: std::sync::OnceLock::new(),
+        }))
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    config
 }
 
 fn build_http_client(accept_invalid_certs: bool) -> reqwest::blocking::Client {
@@ -6663,10 +7474,18 @@ fn build_http_client(accept_invalid_certs: bool) -> reqwest::blocking::Client {
     headers.insert("Sec-CH-UA", ch_ua.parse().unwrap());
     headers.insert("Sec-CH-UA-Mobile", "?0".parse().unwrap());
     headers.insert("Sec-CH-UA-Platform", platform_hint().parse().unwrap());
-    reqwest::blocking::Client::builder()
+    let builder = reqwest::blocking::Client::builder();
+    #[cfg(any(test, feature = "replay"))]
+    let builder = replay_runner::configure_wpt_http_client(builder);
+    // The lenient client verifies nothing, so it needs no roots at all.
+    let builder = if accept_invalid_certs {
+        builder.danger_accept_invalid_certs(true).tls_built_in_root_certs(false)
+    } else {
+        builder.use_preconfigured_tls(verified_tls_config())
+    };
+    builder
         .user_agent(ua)
         .default_headers(headers)
-        .danger_accept_invalid_certs(accept_invalid_certs)
         .gzip(true)
         .brotli(true)
         .deflate(true)
@@ -6691,13 +7510,16 @@ pub fn fetch_document(url: &str) -> Result<(String, String), String> {
         let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         return Ok((text, url.to_string()));
     }
-    let resp = http_client().get(url).send().map_err(|e| e.to_string())?;
+    let resp = http_client().get(url).send().map_err(|e| http_error_message(&e))?;
     let final_url = resp.url().to_string();
-    let text = resp.text().map_err(|e| e.to_string())?;
+    let text = resp.text().map_err(|e| http_error_message(&e))?;
     Ok((text, final_url))
 }
 
 fn fetch_text(url: &str) -> Result<String, String> {
+    if url.starts_with("data:") {
+        return loading::fetch_text_resource(url, None);
+    }
     // ⛔ `file://` is read from disk, not sent to the HTTP client. A document
     // opened from the filesystem loads its stylesheets the same way a browser
     // does; handing the URL to reqwest failed silently and the page rendered
@@ -6725,8 +7547,8 @@ fn fetch_text(url: &str) -> Result<String, String> {
             .header("Sec-Fetch-User", "?1")
             .header("Upgrade-Insecure-Requests", "1")
             .send()
-            .map_err(|e| e.to_string())?;
-        let bytes = resp.bytes().map_err(|e| e.to_string())?;
+            .map_err(|e| http_error_message(&e))?;
+        let bytes = resp.bytes().map_err(|e| http_error_message(&e))?;
         Ok(bytes.to_vec())
     };
     // Try strict TLS first; on failure or empty response, retry with lenient

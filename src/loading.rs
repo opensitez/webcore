@@ -428,6 +428,21 @@ pub struct PageLoadOptions {
     pub request_body: Option<Vec<u8>>,
     pub request_content_type: Option<String>,
     pub cookie_jar: Option<Arc<Mutex<CookieJar>>>,
+    /// Where the document response's protocol metadata is written once its
+    /// headers arrive (the HTTP `Content-Language` header, HTML §3.2.6.2).
+    pub document_response: Option<Arc<Mutex<DocumentResponse>>>,
+}
+
+/// Protocol-level metadata of a loaded document's response.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DocumentResponse {
+    /// The raw `Content-Language` header value, if the response carried one.
+    pub content_language: Option<String>,
+    /// The fetch failed: a network error or a non-2xx status. The document
+    /// shown is then the engine's error page. Only `<object>` acts on it
+    /// (HTML §4.8.7 shows fallback content when "the load failed"); an
+    /// iframe keeps showing the page it got.
+    pub load_failed: bool,
 }
 
 impl Default for PageLoadOptions {
@@ -443,6 +458,7 @@ impl Default for PageLoadOptions {
             request_body: None,
             request_content_type: None,
             cookie_jar: None,
+            document_response: None,
         }
     }
 }
@@ -609,6 +625,9 @@ fn append_document_aggregate(html: &mut String, text: &str) {
 struct ParsedDocumentLoad {
     final_url: String,
     decoded_bytes: usize,
+    /// The resource was a standalone SVG document (`image/svg+xml`): its
+    /// markup, returned whole and never chunked as HTML.
+    svg_markup: Option<String>,
 }
 
 #[derive(Debug)]
@@ -624,6 +643,13 @@ pub(crate) enum ParsedPageLoadEvent {
         url: String,
         source_bytes: usize,
         mutations: Vec<crate::DomMutation>,
+    },
+    /// The navigation's resource is a standalone SVG document
+    /// (`image/svg+xml`): its whole markup, for `Frame::load_svg_with_base`.
+    /// A `Complete` with no mutations follows.
+    SvgDocument {
+        url: String,
+        markup: String,
     },
 }
 
@@ -670,6 +696,8 @@ const HTML_WORKER_CHUNK_BYTES: usize = 16 * 1024;
 enum RawPageLoadEvent {
     Chunk { url: String, html: String },
     Complete { url: String },
+    /// A standalone SVG document's whole markup (`ParsedPageLoadEvent::SvgDocument`).
+    SvgDocument { url: String, markup: String },
     Cancel,
 }
 
@@ -764,6 +792,14 @@ fn html_parser_job(
             };
             match event {
                 RawPageLoadEvent::Cancel => return,
+                // Not HTML: handed on whole, and the HTML parser never runs.
+                RawPageLoadEvent::SvgDocument { url, markup } => {
+                    let source_bytes = markup.len();
+                    if publish(ParsedPageLoadEvent::SvgDocument { url: url.clone(), markup }) {
+                        publish(ParsedPageLoadEvent::Complete { url, source_bytes, mutations: Vec::new() });
+                    }
+                    return;
+                }
                 RawPageLoadEvent::Chunk { url, html } => {
                     if !started {
                         parser = crate::StreamingParser::new(&url);
@@ -852,8 +888,16 @@ pub(crate) fn spawn_parsed_page_load(
         }
         if control.check().is_err() { return; }
         let final_url = match loaded {
+            Ok(ParsedDocumentLoad { final_url, svg_markup: Some(markup), .. }) => {
+                let _ = send_raw_html_event(&raw_tx, RawPageLoadEvent::SvgDocument { url: final_url.clone(), markup });
+                final_url
+            }
             Ok(load) => load.final_url,
             Err(error) => {
+                if let Some(response) = options.document_response.as_ref()
+                    && let Ok(mut response) = response.lock() {
+                    response.load_failed = true;
+                }
                 send_raw_html_owned(&raw_tx, &cancelled, &url, error_page(&url, &error));
                 url
             }
@@ -909,12 +953,21 @@ where
 fn load_document_streaming_chunks<F>(
     url: &str,
     options: &PageLoadOptions,
-    on_chunk: F,
+    mut on_chunk: F,
 ) -> Result<(String, String), String>
 where
     F: FnMut(String, String),
 {
-    load_document_streaming_chunks_controlled(url, options, &DocumentStreamControl::default(), on_chunk)
+    let (body, final_url, kind) =
+        load_document_streaming_chunks_controlled(url, options, &DocumentStreamControl::default(), &mut on_chunk)?;
+    if kind == crate::MarkupKind::Svg {
+        // This loader's consumers take HTML only: an SVG document shows as
+        // its image, as before SVG documents loaded as documents.
+        let html = media_document_with_content_type(&final_url, MediaKind::Image, Some("image/svg+xml"));
+        on_chunk(final_url.clone(), html.clone());
+        return Ok((html, final_url));
+    }
+    Ok((body, final_url))
 }
 
 fn load_parsed_document_streaming_chunks<F>(
@@ -928,27 +981,49 @@ where
 {
     let control = DocumentStreamControl { decoded_reads: true, stream_only: true, ..control.clone() };
     let mut decoded_bytes = 0usize;
-    let (_, final_url) = load_document_streaming_chunks_controlled(url, options, &control, |url, html| {
+    let (body, final_url, kind) = load_document_streaming_chunks_controlled(url, options, &control, |url, html| {
         decoded_bytes = decoded_bytes.saturating_add(html.len());
         on_chunk(url, html);
     })?;
-    Ok(ParsedDocumentLoad { final_url, decoded_bytes })
+    let svg_markup = (kind == crate::MarkupKind::Svg).then(|| {
+        decoded_bytes = body.len();
+        body
+    });
+    Ok(ParsedDocumentLoad { final_url, decoded_bytes, svg_markup })
 }
 
+/// The document at `url`: an HTML document streamed through `on_chunk`
+/// and returned with its final URL and `MarkupKind::Html`, or a standalone
+/// SVG document (`MarkupKind::Svg`) returned whole, never chunked.
 fn load_document_streaming_chunks_controlled<F>(
     url: &str,
     options: &PageLoadOptions,
     control: &DocumentStreamControl,
     mut on_chunk: F,
-) -> Result<(String, String), String>
+) -> Result<(String, String, crate::MarkupKind), String>
 where
     F: FnMut(String, String),
 {
+    use crate::MarkupKind::Html;
     control.check()?;
     if url.starts_with("about:") {
         let html = about_document_html(url).to_string();
         on_chunk(url.to_string(), html.clone());
-        return Ok((html, url.to_string()));
+        return Ok((html, url.to_string(), Html));
+    }
+    // A file has no content type: its `.svg` extension makes it an SVG
+    // document (a response's MIME type decides instead: `svg_document_type`).
+    if options.request_body.is_none()
+        && options.request_method.eq_ignore_ascii_case("get")
+        && reqwest::Url::parse(url).is_ok_and(|url| url.scheme() == "file"
+            && url.path().to_ascii_lowercase().ends_with(".svg"))
+        && let Ok(path) = local_resource_path(url)
+        // An object reports a failed document load and shows its fallback.
+        // Ordinary navigation retains the broken image document below.
+        && (path.is_file() || options.document_response.is_some())
+    {
+        let bytes = std::fs::read(&path).map_err(|e| format!("failed to read file {}: {e}", path.display()))?;
+        return Ok((decode_svg_document(&bytes, None), url.to_string(), crate::MarkupKind::Svg));
     }
     if options.request_body.is_none()
         && options.request_method.eq_ignore_ascii_case("get")
@@ -957,7 +1032,7 @@ where
     {
         let html = media_document(url, kind);
         on_chunk(url.to_string(), html.clone());
-        return Ok((html, url.to_string()));
+        return Ok((html, url.to_string(), Html));
     }
     if url.starts_with("file:") {
         let path = local_resource_path(url)?;
@@ -966,7 +1041,8 @@ where
         let content_type = path.extension().and_then(|extension| extension.to_str())
             .filter(|extension| matches!(extension.to_ascii_lowercase().as_str(), "html" | "htm" | "xhtml"))
             .map(|_| "text/html");
-        return stream_resource_reader_controlled(file, url.to_string(), content_type, options, control, on_chunk);
+        return stream_resource_reader_controlled(file, url.to_string(), content_type, options, control, on_chunk)
+            .map(|(html, url)| (html, url, Html));
     }
     // Remote media needs response MIME precedence, including over headerless snapshots.
     if media_kind_from_url(url).is_some() {
@@ -1166,6 +1242,7 @@ where
     F: FnMut(String, String),
 {
     cached_fetch_document_streaming_chunks_controlled(url, cache_dir, options, &DocumentStreamControl::default(), on_chunk)
+        .map(|(body, final_url, _)| (body, final_url))
 }
 
 fn cached_fetch_document_streaming_chunks_controlled<F>(
@@ -1174,10 +1251,11 @@ fn cached_fetch_document_streaming_chunks_controlled<F>(
     options: &PageLoadOptions,
     control: &DocumentStreamControl,
     mut on_chunk: F,
-) -> Result<(String, String), String>
+) -> Result<(String, String, crate::MarkupKind), String>
 where
     F: FnMut(String, String),
 {
+    use crate::MarkupKind::Html;
     control.check()?;
     // Raw snapshots have no response security headers, including on memory hits.
     if !options.embedding_ancestors.is_empty() {
@@ -1194,17 +1272,24 @@ where
             .unwrap_or_else(|| url.to_string())
     };
     if let Some(data) = raw_cache_get(&key) {
-        return stream_document_reader_controlled(std::io::Cursor::new(data.as_slice()), final_url(), options, control, on_chunk);
+        let mut request = crate::network_log::Request::new("document", url, "memory-cache");
+        let result = stream_document_reader_controlled(std::io::Cursor::new(data.as_slice()), final_url(), options, control, on_chunk);
+        request.finish(data.len(), result.as_ref().err().map(String::as_str));
+        return result.map(|(html, final_url)| (html, final_url, Html));
     }
     if let Ok(file) = std::fs::File::open(&path) {
+        let mut request = crate::network_log::Request::new("document", url, "disk-cache");
+        let bytes = file.metadata().map_or(0, |m| m.len() as usize);
         let final_url = final_url();
         // Cold disk hits still need the decoded body to populate the raw cache.
-        let (html, final_url) = stream_document_reader_controlled(file, final_url, options, &control.collecting(), &mut on_chunk)?;
+        let result = stream_document_reader_controlled(file, final_url, options, &control.collecting(), &mut on_chunk);
+        request.finish(bytes, result.as_ref().err().map(String::as_str));
+        let (html, final_url) = result?;
         raw_cache_put(key, Arc::new(html.as_bytes().to_vec()));
-        return Ok((if control.stream_only { String::new() } else { html }, final_url));
+        return Ok((if control.stream_only { String::new() } else { html }, final_url, Html));
     }
 
-    let (body, final_url) = fetch_document_streaming_chunks_controlled(
+    let (body, final_url, kind) = fetch_document_streaming_chunks_controlled(
         url,
         &PageLoadOptions {
             embedding_ancestors: options.embedding_ancestors.clone(),
@@ -1217,10 +1302,13 @@ where
             request_body: options.request_body.clone(),
             request_content_type: options.request_content_type.clone(),
             cookie_jar: options.cookie_jar.clone(),
+            document_response: options.document_response.clone(),
         },
         control,
         &mut on_chunk,
     )?;
+    // An SVG document is not snapshotted: the snapshot would replay as HTML.
+    if kind == crate::MarkupKind::Svg { return Ok((body, final_url, kind)); }
     let body = Arc::new(body);
     raw_cache_put(key, Arc::new(body.as_bytes().to_vec()));
     enqueue_cache_text(path, body.clone());
@@ -1230,7 +1318,7 @@ where
             Arc::new(final_url.clone()),
         );
     }
-    Ok((if control.stream_only { String::new() } else { (*body).clone() }, final_url))
+    Ok((if control.stream_only { String::new() } else { (*body).clone() }, final_url, Html))
 }
 
 fn fetch_document_streaming_chunks_controlled<F>(
@@ -1238,16 +1326,26 @@ fn fetch_document_streaming_chunks_controlled<F>(
     options: &PageLoadOptions,
     control: &DocumentStreamControl,
     mut on_chunk: F,
-) -> Result<(String, String), String>
+) -> Result<(String, String, crate::MarkupKind), String>
 where
     F: FnMut(String, String),
 {
+    use crate::MarkupKind::Html;
     // HTTP success/empty-response checks and snapshot persistence require a body.
     let collecting = control.collecting();
     let control = &collecting;
     let do_fetch = |client: &reqwest::blocking::Client,
                     on_chunk: &mut dyn FnMut(String, String)|
-     -> Result<(String, String, bool), (String, bool)> {
+     -> Result<(String, String, bool, crate::MarkupKind), (String, bool)> {
+        let mut request = crate::network_log::Request::new("document", url, "network");
+        let mut bytes = 0usize;
+        let active = request.active();
+        let mut observed = |url, html: String| {
+            if active { bytes = bytes.saturating_add(html.len()); }
+            on_chunk(url, html);
+        };
+        let on_chunk: &mut dyn FnMut(String, String) = &mut observed;
+        let result = (|| {
         control.check().map_err(|err| (err, true))?;
         let method = reqwest::Method::from_bytes(options.request_method.as_bytes())
             .unwrap_or(reqwest::Method::GET);
@@ -1276,7 +1374,8 @@ where
         if let Some(body) = options.request_body.clone() {
             req = req.body(body);
         }
-        let resp = req.send().map_err(|e| (e.to_string(), false))?;
+        let resp = req.send().map_err(|e| (crate::http_error_message(&e), false))?;
+        request.response(&resp);
         let final_url = resp.url().to_string();
         let status = resp.status();
         let headers = resp.headers().clone();
@@ -1288,8 +1387,24 @@ where
         {
             jar.store_from_headers(&final_url, &headers);
         }
+        if let Some(response) = options.document_response.as_ref()
+            && let Ok(mut response) = response.lock()
+        {
+            response.content_language = headers.get(reqwest::header::CONTENT_LANGUAGE)
+                .and_then(|value| value.to_str().ok()).map(|value| value.trim().to_owned());
+        }
         if !status.is_success() {
             return Err((format!("HTTP {status} loading {final_url}"), false));
+        }
+        // A navigation to an `image/svg+xml` response is an SVG document:
+        // its MIME type decides, whatever the URL's extension.
+        let content_type = headers.get(reqwest::header::CONTENT_TYPE).and_then(|value| value.to_str().ok());
+        if options.request_body.is_none()
+            && options.request_method.eq_ignore_ascii_case("get")
+            && svg_document_type(content_type)
+        {
+            let bytes = resp.bytes().map_err(|e| (e.to_string(), true))?;
+            return Ok((decode_svg_document(&bytes, content_type), final_url, true, crate::MarkupKind::Svg));
         }
         if options.request_body.is_none()
             && options.request_method.eq_ignore_ascii_case("get")
@@ -1302,32 +1417,68 @@ where
                 .and_then(|value| value.to_str().ok());
             let html = media_document_with_content_type(&final_url, kind, content_type);
             on_chunk(final_url.clone(), html.clone());
-            return Ok((html, final_url, true));
+            return Ok((html, final_url, true, Html));
         }
         let saw_streamed_bytes = true;
         let content_type = headers
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok());
         stream_resource_reader_controlled(resp, final_url, content_type, options, control, on_chunk)
-            .map(|(html, final_url)| (html, final_url, saw_streamed_bytes))
+            .map(|(html, final_url)| (html, final_url, saw_streamed_bytes, Html))
             .map_err(|e| (e, saw_streamed_bytes))
+        })();
+        request.finish(bytes, result.as_ref().err().map(|(error, _)| error.as_str()));
+        result
     };
 
     match do_fetch(&crate::http_client(), &mut on_chunk) {
-        Ok((body, final_url, _)) if !body.is_empty() => Ok((body, final_url)),
+        Ok((body, final_url, _, kind)) if !body.is_empty() => Ok((body, final_url, kind)),
         Err((err, true)) => Err(err),
         Err((_, false)) => match do_fetch(&crate::http_client_lenient(), &mut on_chunk) {
-            Ok((body, final_url, _)) if !body.is_empty() => Ok((body, final_url)),
-            Ok((_, final_url, _)) => Err(format!("empty streamed document from {final_url}")),
+            Ok((body, final_url, _, kind)) if !body.is_empty() => Ok((body, final_url, kind)),
+            Ok((_, final_url, _, _)) => Err(format!("empty streamed document from {final_url}")),
             Err((err, _)) => Err(err),
         },
-        Ok((_, _, true)) => Err("empty streamed document".to_string()),
-        Ok((_, _, false)) => match do_fetch(&crate::http_client_lenient(), &mut on_chunk) {
-            Ok((body, final_url, _)) if !body.is_empty() => Ok((body, final_url)),
-            Ok((_, final_url, _)) => Err(format!("empty streamed document from {final_url}")),
+        Ok((_, _, true, _)) => Err("empty streamed document".to_string()),
+        Ok((_, _, false, _)) => match do_fetch(&crate::http_client_lenient(), &mut on_chunk) {
+            Ok((body, final_url, _, kind)) if !body.is_empty() => Ok((body, final_url, kind)),
+            Ok((_, final_url, _, _)) => Err(format!("empty streamed document from {final_url}")),
             Err((err, _)) => Err(err),
         },
     }
+}
+
+/// Whether a navigation response's `Content-Type` makes it a standalone SVG
+/// document (`image/svg+xml`). Its MIME type decides; a URL's `.svg`
+/// extension counts only for a file, which has no content type.
+fn svg_document_type(content_type: Option<&str>) -> bool {
+    content_type.and_then(|value| value.parse::<mime::Mime>().ok())
+        .is_some_and(|mime| mime.essence_str() == "image/svg+xml")
+}
+
+/// The text of a standalone SVG document. A byte order mark decides first,
+/// then the `Content-Type` charset, then the XML declaration's `encoding`,
+/// else UTF-8; undecodable bytes become U+FFFD (XML's fatal decoding
+/// errors are not reported: `data/wcdoc/cssgaps.md` row 57).
+fn decode_svg_document(bytes: &[u8], content_type: Option<&str>) -> String {
+    let label = content_type.and_then(|value| value.parse::<mime::Mime>().ok())
+        .and_then(|mime| mime.get_param(mime::CHARSET).map(|charset| charset.as_str().to_owned()))
+        .or_else(|| xml_declared_encoding(bytes));
+    let encoding = label.and_then(|label| encoding_rs::Encoding::for_label(label.trim().as_bytes()))
+        .unwrap_or(encoding_rs::UTF_8);
+    encoding.decode(bytes).0.into_owned()
+}
+
+/// The `encoding` of an ASCII-compatible XML declaration (`<?xml version="1.0"
+/// encoding="ISO-8859-1"?>`).
+fn xml_declared_encoding(bytes: &[u8]) -> Option<String> {
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(256)]);
+    let declaration = head.strip_prefix("<?xml")?;
+    let declaration = &declaration[..declaration.find("?>")?];
+    let value = declaration[declaration.find("encoding")? + "encoding".len()..].trim_start().strip_prefix('=')?.trim_start();
+    let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let value = &value[1..];
+    Some(value[..value.find(quote)?].to_string())
 }
 
 #[derive(Clone, Copy)]
@@ -1500,6 +1651,7 @@ fn build_page_document(
         std::time::Duration::ZERO,
         true,
         resource_stylesheet_scheduler,
+        crate::MarkupKind::Html,
     )
 }
 
@@ -1731,6 +1883,7 @@ where
         let key = raw_cache_key(cache_dir, &cache_url);
         if let Some(data) = raw_cache_get(&key) {
             if decode_cached_css_streaming(&data, &mut on_chunk).is_ok() {
+                crate::network_log::Request::new("stylesheet", url, "memory-cache").finish(data.len(), None);
                 return Ok(());
             }
         }
@@ -1759,6 +1912,7 @@ where
                         on_chunk(&tail);
                     }
                     raw_cache_put(key, Arc::new(body));
+                    crate::network_log::Request::new("stylesheet", url, "disk-cache").finish(file.metadata().map_or(0, |m| m.len() as usize), None);
                     return Ok(());
                 }
             }
@@ -1866,6 +2020,7 @@ pub fn cached_fetch_bytes_arc(url: &str, cache_dir: &str) -> Result<Arc<Vec<u8>>
 
 fn cached_fetch_bytes_uncached(url: &str, cache_dir: &str) -> Result<Arc<Vec<u8>>, String> {
     if let Some(data) = cached_bytes_if_present(url, cache_dir) {
+        crate::network_log::Request::new("resource", url, "cache").finish(data.len(), None);
         return Ok(data);
     }
     let data = Arc::new(fetch_bytes(url)?);
@@ -1936,12 +2091,86 @@ pub(crate) fn local_resource_path(url: &str) -> Result<std::path::PathBuf, Strin
     }
 }
 
+/// The serialized origin of an `http(s)` URL (`scheme://host[:port]`).
+pub fn http_origin(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    matches!(parsed.scheme(), "http" | "https").then(|| parsed.origin().ascii_serialization())
+}
+
+/// Whether a resource at `url` is cross-origin to a document at `base_url`
+/// (HTML "same origin"). Only network origins are compared: a local file or
+/// `data:` resource counts as same-origin to any document, and a network
+/// resource is cross-origin to a document that has no network origin (its
+/// origin is opaque, `Origin: null`).
+pub fn is_cross_origin(url: &str, base_url: &str) -> bool {
+    match (http_origin(url), http_origin(base_url)) {
+        (Some(resource), Some(document)) => resource != document,
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
+}
+
+/// The CORS check (Fetch §3.2.3) for a response to a request without
+/// credentials from `origin`: `Access-Control-Allow-Origin` is `*` or the
+/// origin itself.
+pub fn cors_allows(headers: &reqwest::header::HeaderMap, origin: &str) -> Result<(), String> {
+    match headers.get("access-control-allow-origin").and_then(|value| value.to_str().ok()).map(str::trim) {
+        Some("*") => Ok(()),
+        Some(value) if value == origin => Ok(()),
+        Some(value) => Err(format!("CORS: Access-Control-Allow-Origin {value:?} does not allow {origin}")),
+        None => Err(format!("CORS: no Access-Control-Allow-Origin header for a request from {origin}")),
+    }
+}
+
+/// `fetch_bytes` in CORS request mode (Fetch "cors"): the request carries
+/// the document's `Origin` and the response must pass `cors_allows`, else
+/// the bytes are not exposed. css-shapes-1 §6 fetches `shape-outside`
+/// images this way. `origin` is the document's serialized origin, or `null`
+/// for an opaque one. Local resources need no check.
+pub fn fetch_bytes_cors(url: &str, origin: &str) -> Result<Vec<u8>, String> {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return fetch_bytes(url);
+    }
+    let mut request = crate::network_log::Request::new("resource", url, "network");
+    let do_fetch = |client: &reqwest::blocking::Client| -> Result<Vec<u8>, (String, bool)> {
+        let resp = client
+            .get(url)
+            .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+            .header("Origin", origin)
+            .header("Sec-Fetch-Dest", "image")
+            .header("Sec-Fetch-Mode", "cors")
+            .header("Sec-Fetch-Site", "cross-site")
+            .send()
+            .map_err(|e| (crate::http_error_message(&e), true))?;
+        request.response(&resp);
+        if !resp.status().is_success() {
+            return Err((format!("HTTP {}", resp.status()), false));
+        }
+        cors_allows(resp.headers(), origin).map_err(|error| (error, false))?;
+        let bytes = resp.bytes().map_err(|e| (crate::http_error_message(&e), false))?;
+        Ok(bytes.to_vec())
+    };
+    let result = match do_fetch(&crate::http_client()) {
+        Ok(bytes) if !bytes.is_empty() => Ok(bytes),
+        Err((_, true)) if url.starts_with("https://") => {
+            do_fetch(&crate::http_client_lenient()).map_err(|(e, _)| e)
+        }
+        Err((error, _)) => Err(error),
+        Ok(_) => Err("empty image response".to_string()),
+    };
+    request.finish(result.as_ref().map_or(0, Vec::len), result.as_ref().err().map(String::as_str));
+    result
+}
+
 pub fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
+    let mut request = crate::network_log::Request::new("resource", url,
+        if url.starts_with("http:") || url.starts_with("https:") { "network" } else { "file" });
     let started = crate::profile::is_enabled().then(std::time::Instant::now);
     let profile_epoch = crate::profile::epoch();
     if !url.starts_with("http://") && !url.starts_with("https://") {
         let path = local_resource_path(url)?;
         let result = std::fs::read(path).map_err(|e| e.to_string());
+        request.finish(result.as_ref().map_or(0, Vec::len), result.as_ref().err().map(String::as_str));
         if let Some(started) = started {
             crate::profile::record_resource_for(
                 profile_epoch,
@@ -1965,11 +2194,12 @@ pub fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
             .header("Sec-Fetch-Mode", "no-cors")
             .header("Sec-Fetch-Site", "cross-site")
             .send()
-            .map_err(|e| (e.to_string(), true))?;
+            .map_err(|e| (crate::http_error_message(&e), true))?;
+        request.response(&resp);
         if !resp.status().is_success() {
             return Err((format!("HTTP {}", resp.status()), false));
         }
-        let bytes = resp.bytes().map_err(|e| (e.to_string(), false))?;
+        let bytes = resp.bytes().map_err(|e| (crate::http_error_message(&e), false))?;
         Ok(bytes.to_vec())
     };
     let result = match do_fetch(&crate::http_client()) {
@@ -1980,6 +2210,7 @@ pub fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
         Err((error, _)) => Err(error),
         Ok(_) => Err("empty image response".to_string()),
     };
+    request.finish(result.as_ref().map_or(0, Vec::len), result.as_ref().err().map(String::as_str));
     if let Some(started) = started {
         crate::profile::record_resource_for(
             profile_epoch,
@@ -2048,6 +2279,19 @@ fn fetch_text_resource_uncached_streaming<F>(url: &str, mut on_chunk: F) -> Resu
 where
     F: FnMut(&[u8], Option<&'static encoding_rs::Encoding>),
 {
+    if url.starts_with("data:") {
+        let request = url.split_once('#').map_or(url, |(request, _)| request);
+        let (header, bytes) = crate::images::data_url_parts(request)
+            .ok_or("invalid stylesheet data URL")?;
+        let media: mime::Mime = header.trim().parse().map_err(|_| "invalid stylesheet MIME type")?;
+        if media.essence_str() != "text/css" {
+            return Err("stylesheet data URL requires text/css".into());
+        }
+        let encoding = media.get_param(mime::CHARSET)
+            .and_then(|label| encoding_rs::Encoding::for_label(label.as_str().as_bytes()));
+        on_chunk(&bytes, encoding);
+        return Ok(());
+    }
     if !url.starts_with("http://") && !url.starts_with("https://") {
         let path = local_resource_path(url)?;
         let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
@@ -2067,6 +2311,15 @@ where
     let mut do_fetch = |lenient: bool,
                     on_chunk: &mut dyn FnMut(&[u8], Option<&'static encoding_rs::Encoding>)|
      -> Result<(), (String, bool)> {
+        let mut request = crate::network_log::Request::new("stylesheet", url, "network");
+        let active = request.active();
+        let mut bytes = 0usize;
+        let mut observed = |chunk: &[u8], encoding| {
+            if active { bytes = bytes.saturating_add(chunk.len()); }
+            on_chunk(chunk, encoding);
+        };
+        let on_chunk: &mut dyn FnMut(&[u8], Option<&'static encoding_rs::Encoding>) = &mut observed;
+        let result = (|| {
         let request_started = profile.map(|_| std::time::Instant::now());
         let acquire = || if lenient { crate::http_client_lenient() } else { crate::http_client() };
         let client = if profile.is_some() {
@@ -2083,7 +2336,8 @@ where
         if let Some(started) = request_started {
             timings.request_to_headers += started.elapsed();
         }
-        let mut resp = response.map_err(|e| (e.to_string(), true))?;
+        let mut resp = response.map_err(|e| (crate::http_error_message(&e), true))?;
+        request.response(&resp);
         let status = resp.status();
         if !status.is_success() {
             return Err((format!("HTTP {status} loading stylesheet {url}"), false));
@@ -2098,6 +2352,9 @@ where
             return Err((format!("empty stylesheet response from {url}"), false));
         }
         Ok(())
+        })();
+        request.finish(bytes, result.as_ref().err().map(|(error, _)| error.as_str()));
+        result
     };
     let mut saw = false;
     let mut first = |bytes: &[u8], encoding| {
@@ -2166,6 +2423,11 @@ impl CssByteDecoder {
         self.decoder = Some(decoder);
         text
     }
+}
+
+#[cfg(any(test, feature = "replay"))]
+pub(crate) fn decode_replay_stylesheet(bytes: &[u8], encoding: Option<&'static encoding_rs::Encoding>) -> String {
+    CssByteDecoder { http_encoding: encoding, ..Default::default() }.push(bytes, true)
 }
 
 fn css_encoding_from_prefix(
@@ -2324,6 +2586,19 @@ fn read_css_cache_header(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stylesheet_data_urls_decode_in_both_author_resource_paths() {
+        for (url, expected) in [
+            ("data:text/css,%23target%7Bwidth%3A37px%7D#ignored", "#target{width:37px}"),
+            ("data:text/css;base64,Ym9keXt9", "body{}"),
+            ("data:text/css;charset=windows-1252,/*%20caf%E9%20*/", "/* café */"),
+        ] {
+            assert_eq!(super::fetch_text_resource(url, None).unwrap(), expected);
+            assert_eq!(crate::fetch_text(url).unwrap(), expected);
+        }
+        assert!(super::fetch_text_resource("data:text/plain,body%7B%7D", None).is_err());
+    }
+
     struct ParsedStreamTestDir(std::path::PathBuf);
 
     impl ParsedStreamTestDir {
@@ -2422,7 +2697,7 @@ mod tests {
         let mut delivered = String::new();
         super::DOCUMENT_AGGREGATE_BYTES.with(|count| count.set(0));
         // Exercise the cache branch directly: normal loopback navigation bypasses snapshots.
-        let (body, returned_url) = super::cached_fetch_document_streaming_chunks_controlled(
+        let (body, returned_url, _) = super::cached_fetch_document_streaming_chunks_controlled(
             &url, cache_dir, &super::PageLoadOptions::default(), &control, |chunk_url, text| {
                 assert_eq!(chunk_url, final_url);
                 delivered.push_str(&text);
@@ -2593,6 +2868,7 @@ mod tests {
                     break;
                 }
                 super::RawPageLoadEvent::Cancel => panic!("unexpected cancellation"),
+                super::RawPageLoadEvent::SvgDocument { .. } => panic!("unexpected SVG document"),
             }
         }
         producer.join().unwrap();
@@ -2803,7 +3079,14 @@ mod tests {
         assert_eq!(bytes, pieces.iter().map(|piece| piece.len()).sum::<usize>());
         assert!(mutations.iter().any(|mutation| matches!(mutation, crate::DomMutation::AppendText { text, .. } if text == "caf\u{e9}")));
         assert!(mutations.iter().any(|mutation| matches!(mutation, crate::DomMutation::ResourceHint { kind: crate::ResourceKind::Image, .. })));
-        assert!(!mutations.iter().any(|mutation| matches!(mutation, crate::DomMutation::AppendText { text, .. } if text.contains("fake"))));
+        // The script's source is its Text child (HTML §13.2.6.4.4), one
+        // raw string: the `<p>` inside it is not markup.
+        let fake: Vec<_> = mutations.iter().filter_map(|mutation| match mutation {
+            crate::DomMutation::AppendText { text, .. } if text.contains("fake") => Some(text.as_str()), _ => None,
+        }).collect();
+        assert_eq!(fake, ["var x='<p>fake</p>';"]);
+        assert_eq!(mutations.iter().filter(|mutation| matches!(mutation,
+            crate::DomMutation::InsertElement { tag, .. } if tag == "p")).count(), 1);
         raw.send(super::RawPageLoadEvent::Complete { url: "about:worker".into() }).unwrap();
         match parsed.rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap() {
             super::ParsedPageLoadEvent::Complete { mutations: tail, .. } => mutations.extend(tail),
@@ -2845,7 +3128,9 @@ mod tests {
         }
         assert_eq!(bytes, pieces.iter().map(|piece| piece.len()).sum::<usize>());
         let text: String = mutations.iter().filter_map(|mutation| match mutation {
-            crate::DomMutation::AppendText { text, .. } => Some(text.as_str()), _ => None,
+            crate::DomMutation::AppendText { text, .. }
+            | crate::DomMutation::AppendTextContinuation { text, .. } => Some(text.as_str()),
+            _ => None,
         }).collect();
         assert_eq!(text, "caf\u{e9} & \u{20ac} \u{1f600}");
         assert!(mutations.iter().any(|mutation| matches!(mutation, crate::DomMutation::TitleChanged { title } if title == "A & B")));
@@ -4676,7 +4961,7 @@ mod tests {
         );
         let hero = warmed.get_element_by_id("hero").unwrap();
         let hero_box = warmed.get_box_by_id(hero).unwrap();
-        assert_eq!(hero_box.style.color, crate::Color::rgb(9, 8, 7));
+        assert_eq!(hero_box.style.text.color, crate::Color::rgb(9, 8, 7));
 
         std::fs::write(&css, "#hero { color: rgb(200, 0, 0); }").unwrap();
         let preview = crate::load_html_reusing_with_resource_loaders_and_wait_mode(
@@ -4699,11 +4984,11 @@ mod tests {
         let hero = preview.get_element_by_id("hero").unwrap();
         let hero_box = preview.get_box_by_id(hero).unwrap();
         assert_eq!(
-            hero_box.style.color,
+            hero_box.style.text.color,
             crate::Color::rgb(9, 8, 7),
             "preview should use the already parsed linked stylesheet without fetching the changed file"
         );
-        assert_eq!(hero_box.style.background_color, crate::Color::rgb(1, 2, 3));
+        assert_eq!(hero_box.style.background.background_color, crate::Color::rgb(1, 2, 3));
     }
 
     #[test]
@@ -5030,4 +5315,57 @@ fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+#[cfg(test)]
+mod cors_fetch_tests {
+    use super::*;
+
+    fn serve(response: &'static str) -> (String, std::thread::JoinHandle<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/shape.png", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            let mut request = [0; 4096];
+            let read = stream.read(&mut request).unwrap();
+            stream.write_all(response.as_bytes()).unwrap();
+            String::from_utf8_lossy(&request[..read]).into_owned()
+        });
+        (url, handle)
+    }
+
+    #[test]
+    fn cross_origin_compares_network_origins_only() {
+        assert!(is_cross_origin("http://images.test/a.png", "http://example.test/page.html"));
+        assert!(is_cross_origin("http://example.test:8080/a.png", "http://example.test/page.html"));
+        assert!(!is_cross_origin("http://example.test/a.png", "http://example.test/dir/page.html"));
+        assert!(is_cross_origin("http://example.test/a.png", "file:///tmp/page.html"));
+        assert!(!is_cross_origin("file:///tmp/a.png", "file:///tmp/page.html"));
+        assert!(!is_cross_origin("data:image/png;base64,AAAA", "http://example.test/"));
+        assert_eq!(http_origin("https://example.test:8443/x").as_deref(), Some("https://example.test:8443"));
+    }
+
+    #[test]
+    fn cors_fetch_sends_origin_and_requires_allow_origin() {
+        let (url, server) = serve("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nPNG!");
+        let error = fetch_bytes_cors(&url, "http://example.test").unwrap_err();
+        assert!(error.starts_with("CORS:"), "{error}");
+        let request = server.join().unwrap().to_ascii_lowercase();
+        assert!(request.contains("origin: http://example.test\r\n"), "{request}");
+        assert!(request.contains("sec-fetch-mode: cors\r\n"), "{request}");
+
+        let (url, server) = serve("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\nPNG!");
+        assert_eq!(fetch_bytes_cors(&url, "http://example.test").unwrap(), b"PNG!");
+        server.join().unwrap();
+
+        let (url, server) = serve("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nAccess-Control-Allow-Origin: http://other.test\r\nConnection: close\r\n\r\nPNG!");
+        assert!(fetch_bytes_cors(&url, "http://example.test").is_err());
+        server.join().unwrap();
+
+        let (url, server) = serve("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nAccess-Control-Allow-Origin: http://example.test\r\nConnection: close\r\n\r\nPNG!");
+        assert_eq!(fetch_bytes_cors(&url, "http://example.test").unwrap(), b"PNG!");
+        server.join().unwrap();
+    }
 }
