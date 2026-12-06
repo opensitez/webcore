@@ -1,3 +1,19 @@
+# 20261205 0.6.0
+- resize optimization up to 10x faster
+- core fixes
+  - css multi column, text fixes, svg fixes
+  - improved video support
+- updated crates: accelerate, webmedia, webcanvas
+- updated form widgets
+- wpt test js interpreter is now standalon baby-js
+- baby-js
+  - grammar gaps fixed
+  - runtime is more than step
+  - instrumentations
+- wcdriver, tool for wpt uses baby-js 
+
+- 90% wpt test score
+
 # 20260903 0.4.0
 - fonts, images are now standalone webmedia
 - video support
