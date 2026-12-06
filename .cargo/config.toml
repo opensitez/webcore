@@ -1,0 +1,2 @@
+# Prefer the nested BabyJS checkout when developing Webcore.
+include = [{ path = "../baby-js/.cargo/local-source.toml", optional = true }]
