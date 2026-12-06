@@ -99,6 +99,23 @@ deadline. It never paints, forwards native input, or runs an OS event loop.
 Attached contexts use the same Window/Document registry as the DOM bridge;
 `BrowserView::document()` and its mutable variants return scoped document guards.
 
+## Workspace applications
+
+Build both applications from the Webcore repository root.
+
+```sh
+cargo build --release -p browser -p wcdriver
+cargo run --release -p browser -- https://example.com
+cargo run --release -p wcdriver -- run examples/replay_tests/script-box.html
+```
+
+The executables are `target/release/browser` and `target/release/wcdriver`.
+The browser uses Webcore's native UI. The driver uses Webcore's BabyJS
+scripting adapter and supports headless tests and timeout workers.
+[Driver usage and WPT setup](crates/wcdriver/README.md)
+
+## Examples
+
 The repository includes several examples demonstrating the capabilities of `webcore`. You can run them using `cargo run --example <name>`:
 
 - `demo`: Combined local demo browser with a `Demos` menu for switching pages
